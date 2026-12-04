@@ -1,0 +1,94 @@
+# jorgito — API, variables y despliegue
+
+## Qué hace
+
+MCP (Model Context Protocol) de memoria persistente para agentes. Guarda, por proyecto:
+decisiones técnicas, lecciones reutilizables, errores con causa/fix y cuántas veces se
+repitieron, endpoints de APIs con ejemplos de request/response, y qué skills funcionaron
+(hay un ranking de efectividad).
+
+El agente consulta antes de trabajar (`memoria_para_tarea`) y guarda al terminar.
+Esto permite responder "¿qué hicimos en otro proyecto?" desde cualquier proyecto.
+
+- Repo: https://github.com/jorgrodri/jorgito-mcp
+- Stack: Rust 1.100 + rmcp 3.12.1 + SQLite (rusqlite, FTS5) + axum
+- Artefacto: binario único, ~13 MB, sin runtime
+
+## API / transportes
+
+| Modo | Uso | Comando |
+|---|---|---|
+| stdio | local, OpenCode abre el proceso | `memoria-mcp.exe` (sin args) |
+| HTTP | VPS / remoto | `jorgito --http` |
+
+### Endpoints HTTP
+
+| Ruta | Método | Auth | Respuesta |
+|---|---|---|---|
+| `/health` | GET | no | `200 ok` (healthcheck de Dokploy) |
+| `/mcp` | POST | `Authorization: Bearer $MCP_TOKEN` | JSON-RPC sobre SSE (`text/event-stream`) |
+
+Ejemplo de initialize:
+```bash
+curl -X POST https://TU-DOMINIO/mcp \
+  -H "Authorization: Bearer $MCP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cliente","version":"1"}}}'
+```
+
+### Tools (15)
+
+`proyecto_registrar`, `proyecto_listar`, `proyecto_ficha`, `proyecto_importar`,
+`endpoint_registrar`, `endpoint_listar`, `decision_registrar`, `leccion_guardar`,
+`error_registrar`, `error_resolver`, `skill_registrar`, `skill_ranking`,
+`memoria_buscar`, `memoria_para_tarea`, `memoria_stats`.
+
+## Variables de entorno
+
+| Variable | Default | Dónde | Para qué |
+|---|---|---|---|
+| `MCP_TOKEN` | — (obligatorio en HTTP) | Dokploy Environment + OpenCode header | Contraseña del endpoint; sin ella el server ni arranca en HTTP |
+| `MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Dokploy Environment | Lista blanca de Hosts (anti DNS-rebinding). Poner el dominio público, separado por comas |
+| `MEMORIA_DB` | `/data/memoria.db` en Docker; junto al exe en local | Dokploy Environment / config local | Ruta del SQLite; siempre absoluta |
+| `BIND_ADDR` | `0.0.0.0:3000` | Dokploy Environment | IP:puerto de escucha |
+| `RUST_LOG` | `info` | Dokploy Environment | Nivel de log a stderr |
+
+Importante: Dokploy compila con **Dockerfile**, no lee `docker-compose.yml`; esas variables
+hay que cargarlas en la pestaña Environment de la app.
+
+## Despliegue
+
+Repo GitHub → Dokploy New Application (Source: Git) → rama `main` → Dockerfile →
+puerto 3000 → dominio + SSL → Environment con las variables de arriba.
+El Dockerfile usa cache mounts de BuildKit: el primer build tarda ~90 s, los siguientes segundos.
+
+## Cliente remoto en OpenCode
+
+```json
+"mcp": { "servers": { "jorgito": {
+  "type": "remote",
+  "url": "https://TU-DOMINIO/mcp",
+  "oauth": false,
+  "headers": { "Authorization": "Bearer TU_MCP_TOKEN" }
+}}}
+```
+
+## Backup / restore
+
+Todo el estado es `memoria.db` en el volumen `/data`.
+```bash
+docker cp jorgito:/data/memoria.db ./memoria.db      # backup
+docker cp ./memoria.db jorgito:/data/memoria.db      # restore (con la app parada)
+```
+
+## Mejoras sugeridas (priorizadas)
+
+1. **Backup automático**: cron en el VPS que copie `/data/memoria.db` a otro disco/S3; hoy solo hay copia manual.
+2. **Rotación de token**: cambiar `MCP_TOKEN` periódicamente y guardarlo en Secrets Manager de Dokploy en vez de texto plano.
+3. **Export/import desde el propio MCP**: tool `memoria_exportar` para migrar sin `docker cp`.
+4. **Búsqueda semántica**: además de FTS5, embeddings para encontrar lecciones por significado, no solo palabras.
+5. **Rate limiting + audit log**: quién consultó qué y cuántas veces, útil si se usa desde varias máquinas.
+6. **Tool de salud**: `memoria_doctor` que detecte DB corrupta, FTS desincronizado y entradas duplicadas.
+7. **Cierre automático de sesión**: hook `Stop` que guarde lecciones/errores del proyecto al terminar, sin depender de que el agente lo recuerde.
+8. **Tags/etiquetas globales**: filtrar memoria por equipo, cliente o repositorio.
