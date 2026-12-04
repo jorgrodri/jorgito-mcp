@@ -75,7 +75,7 @@ El archivo `memoria.db` es todo el estado. Copialo con la app cerrada, o usá
 
 ## Despliegue en Dokploy
 
-El servidor tiene dos modos: por defecto **stdio** (local) y `--http` (Streamable HTTP para VPS).
+El servidor tiene dos modos: por defecto **stdio** (local) y `--http` (Streamable HTTP para VPS). El Dockerfile usa cache mounts de BuildKit para que los redeploys solo recompilen el código cambiado.
 En HTTP la ruta es `/mcp`, exige `Authorization: Bearer $MCP_TOKEN` y expone `/health` público.
 
 1. Subí este repo a GitHub.
