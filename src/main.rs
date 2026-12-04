@@ -1,0 +1,808 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Router,
+    extract::State,
+    http::{HeaderMap, Request, StatusCode},
+    middleware,
+    response::Response,
+    routing::get,
+};
+use rmcp::{
+    ServerHandler, ServiceExt,
+    transport::{
+        StreamableHttpServerConfig,
+        streamable_http_server::{StreamableHttpService, session::local::LocalSessionManager},
+    },
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    schemars::JsonSchema,
+    tool, tool_handler, tool_router,
+    transport::stdio,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+
+// ---------- argumentos ----------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProyectoArgs {
+    /// Nombre corto y unico del proyecto
+    pub nombre: String,
+    /// Ruta local o repo
+    pub ruta: Option<String>,
+    /// Stack principal (ej: "Angular + Node + Postgres")
+    pub stack: Option<String>,
+    /// Resumen de una linea: que es y para que
+    pub resumen: Option<String>,
+    /// URL del repositorio
+    pub repo: Option<String>,
+    /// URL de produccion (ej: https://miapp.com)
+    pub url_prod: Option<String>,
+    /// URL de desarrollo o staging (ej: http://localhost:3000)
+    pub url_dev: Option<String>,
+    /// URL de documentacion o panel
+    pub url_docs: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FichaArgs {
+    /// Nombre del proyecto
+    pub nombre: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecisionArgs {
+    /// Proyecto donde se tomo la decision
+    pub proyecto: String,
+    /// Titulo corto de la decision
+    pub titulo: String,
+    /// Que se decidio hacer
+    pub decision: String,
+    /// Por que (trade-offs, restricciones)
+    pub motivo: Option<String>,
+    /// Alternativas que se descartaron
+    pub alternativas: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LeccionArgs {
+    /// Proyecto al que aplica (vacio = leccion general)
+    pub proyecto: Option<String>,
+    /// Titulo corto y buscable
+    pub titulo: String,
+    /// La regla reutilizable que hay que recordar
+    pub leccion: String,
+    /// Que paso / en que situacion se aprendio
+    pub contexto: Option<String>,
+    /// Tags separados por coma
+    pub tags: Option<String>,
+    /// Confianza 1-5 (default 3)
+    pub confianza: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ErrorArgs {
+    /// Sintoma observable (mensaje de error normalizado)
+    pub sintoma: String,
+    /// Stack donde ocurrio (ej: "sqlite", "nextjs", "docker")
+    pub stack: Option<String>,
+    /// Causa raiz
+    pub causa: Option<String>,
+    /// Solucion aplicada
+    pub solucion: Option<String>,
+    pub proyecto: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResolverArgs {
+    /// Sintoma registrado
+    pub sintoma: String,
+    pub stack: Option<String>,
+    /// Solucion final (opcional si ya estaba)
+    pub solucion: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkillArgs {
+    /// Nombre/id de la skill
+    pub skill: String,
+    /// util | parcial | inutil
+    pub resultado: Option<String>,
+    pub proyecto: Option<String>,
+    /// Para que se uso y como salio
+    pub nota: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RankingArgs {
+    /// Filtrar por proyecto (opcional)
+    pub proyecto: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BuscarArgs {
+    /// Texto libre a buscar
+    pub consulta: String,
+    /// Filtrar por tipo: proyecto | decision | leccion | error | skill
+    pub tipo: Option<String>,
+    /// Filtrar por proyecto
+    pub proyecto: Option<String>,
+    /// Maximo de resultados (default 10)
+    pub limite: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TareaArgs {
+    /// Proyecto actual (opcional)
+    pub proyecto: Option<String>,
+    /// Stack o tecnologia a usar (opcional)
+    pub stack: Option<String>,
+    /// Que se va a hacer (opcional)
+    pub consulta: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EndpointArgs {
+    /// Proyecto al que pertenece
+    pub proyecto: String,
+    /// Nombre corto (ej: "login", "listar clientes")
+    pub nombre: String,
+    /// Metodo HTTP (GET, POST, PUT, DELETE...)
+    pub metodo: Option<String>,
+    /// Ruta relativa (ej: /api/clientes) o URL completa
+    pub ruta: String,
+    /// Que hace y para que sirve
+    pub descripcion: Option<String>,
+    /// Ejemplo de request (JSON o texto)
+    pub request: Option<String>,
+    /// Ejemplo de respuesta (JSON o texto)
+    pub response: Option<String>,
+    /// Auth requerida (ej: "Bearer JWT", "ninguna")
+    pub auth: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EndpointsArgs {
+    /// Proyecto
+    pub proyecto: String,
+    /// Filtrar por texto (metodo, ruta o nombre)
+    pub filtro: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ImportarArgs {
+    /// Ruta de una carpeta de proyecto
+    pub ruta: String,
+}
+
+// ---------- servidor ----------
+
+#[derive(Clone)]
+pub struct Memoria {
+    db: Arc<Mutex<Connection>>,
+    tool_router: ToolRouter<Self>,
+}
+
+fn fts_query(raw: &str) -> String {
+    let terms: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("{}*", t.to_lowercase()))
+        .collect();
+    terms.join(" OR ")
+}
+
+fn lines(rows: Result<Vec<String>, String>, empty: &str) -> String {
+    match rows {
+        Ok(v) if v.is_empty() => empty.to_string(),
+        Ok(v) => v.join("\n"),
+        Err(e) => format!("error: {}", e),
+    }
+}
+
+fn query_lines<F>(
+    db: &Connection,
+    sql: &str,
+    p: &[&dyn rusqlite::ToSql],
+    f: F,
+) -> Result<Vec<String>, String>
+where
+    F: Fn(&rusqlite::Row) -> rusqlite::Result<String>,
+{
+    let mut st = db.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = st.query_map(p, f).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn fts_sync(
+    db: &Connection,
+    tipo: &str,
+    id: i64,
+    proyecto: Option<&str>,
+    contenido: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM memoria_fts WHERE tipo=?1 AND ref_id=?2",
+        params![tipo, id],
+    )?;
+    db.execute(
+        "INSERT INTO memoria_fts(tipo, ref_id, proyecto, contenido) VALUES(?1,?2,?3,?4)",
+        params![tipo, id, proyecto, contenido],
+    )?;
+    Ok(())
+}
+
+impl Memoria {
+    pub fn new(path: &str) -> anyhow::Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS proyectos(
+              id INTEGER PRIMARY KEY,
+              nombre TEXT UNIQUE NOT NULL,
+              ruta TEXT, stack TEXT, resumen TEXT, repo TEXT,
+              url_prod TEXT, url_dev TEXT, url_docs TEXT,
+              estado TEXT DEFAULT 'activo',
+              creado TEXT DEFAULT (datetime('now')),
+              actualizado TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS decisiones(
+              id INTEGER PRIMARY KEY,
+              proyecto TEXT NOT NULL,
+              titulo TEXT NOT NULL,
+              decision TEXT NOT NULL,
+              motivo TEXT, alternativas TEXT,
+              creado TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS lecciones(
+              id INTEGER PRIMARY KEY,
+              proyecto TEXT, titulo TEXT NOT NULL,
+              contexto TEXT, leccion TEXT NOT NULL, tags TEXT,
+              confianza INTEGER DEFAULT 3,
+              creado TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS errores(
+              id INTEGER PRIMARY KEY,
+              sintoma TEXT NOT NULL, stack TEXT,
+              causa TEXT, solucion TEXT, proyecto TEXT,
+              ocurrencias INTEGER DEFAULT 1,
+              resuelto INTEGER DEFAULT 0,
+              creado TEXT DEFAULT (datetime('now')),
+              ultimo TEXT DEFAULT (datetime('now')),
+              UNIQUE(sintoma, stack)
+            );
+            CREATE TABLE IF NOT EXISTS skills_usadas(
+              id INTEGER PRIMARY KEY,
+              skill TEXT NOT NULL, proyecto TEXT, resultado TEXT, nota TEXT,
+              creado TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS endpoints(
+              id INTEGER PRIMARY KEY,
+              proyecto TEXT NOT NULL,
+              nombre TEXT NOT NULL,
+              metodo TEXT DEFAULT 'GET',
+              ruta TEXT NOT NULL,
+              descripcion TEXT,
+              request TEXT, response TEXT, auth TEXT,
+              estado TEXT DEFAULT 'activo',
+              creado TEXT DEFAULT (datetime('now')),
+              actualizado TEXT DEFAULT (datetime('now')),
+              UNIQUE(proyecto, metodo, ruta)
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS memoria_fts
+              USING fts5(tipo, ref_id UNINDEXED, proyecto UNINDEXED, contenido,
+                         tokenize='unicode61 remove_diacritics 2');
+            "#,
+        )?;
+        for (col, ty) in [("url_prod", "TEXT"), ("url_dev", "TEXT"), ("url_docs", "TEXT")] {
+            let n: i64 = conn.query_row(
+                "SELECT count(*) FROM pragma_table_info('proyectos') WHERE name=?1",
+                params![col], |r| r.get(0)).unwrap_or(0);
+            if n == 0 {
+                conn.execute_batch(&format!("ALTER TABLE proyectos ADD COLUMN {} {}", col, ty))?;
+            }
+        }
+        Ok(Self {
+            db: Arc::new(Mutex::new(conn)),
+            tool_router: Self::tool_router(),
+        })
+    }
+}
+
+#[tool_router]
+impl Memoria {
+    #[tool(description = "Registra o actualiza un proyecto: nombre, ruta, stack, resumen y repo")]
+    fn proyecto_registrar(&self, Parameters(a): Parameters<ProyectoArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO proyectos(nombre, ruta, stack, resumen, repo, url_prod, url_dev, url_docs)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(nombre) DO UPDATE SET
+               ruta=coalesce(excluded.ruta, ruta),
+               stack=coalesce(excluded.stack, stack),
+               resumen=coalesce(excluded.resumen, resumen),
+               repo=coalesce(excluded.repo, repo),
+               url_prod=coalesce(excluded.url_prod, url_prod),
+               url_dev=coalesce(excluded.url_dev, url_dev),
+               url_docs=coalesce(excluded.url_docs, url_docs),
+               actualizado=datetime('now')",
+            params![a.nombre, a.ruta, a.stack, a.resumen, a.repo, a.url_prod, a.url_dev, a.url_docs],
+        ).map_err(|e| e.to_string())?;
+        let id: i64 = db.query_row("SELECT id FROM proyectos WHERE nombre=?1", params![a.nombre], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let contenido = format!("{} {} {}", a.nombre, a.stack.unwrap_or_default(), a.resumen.clone().unwrap_or_default());
+        fts_sync(&db, "proyecto", id, Some(&a.nombre), &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("proyecto '{}' registrado", a.nombre))
+    }
+
+    #[tool(description = "Lista los proyectos registrados con stack, resumen y cantidad de memoria acumulada")]
+    fn proyecto_listar(&self) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let rows = query_lines(&db,
+            "SELECT p.nombre, coalesce(p.stack,'-'), coalesce(p.resumen,'-'),
+                    (SELECT count(*) FROM lecciones l WHERE l.proyecto=p.nombre),
+                    (SELECT count(*) FROM errores e WHERE e.proyecto=p.nombre),
+                    (SELECT count(*) FROM skills_usadas s WHERE s.proyecto=p.nombre),
+                    (SELECT count(*) FROM decisiones d WHERE d.proyecto=p.nombre)
+             FROM proyectos p ORDER BY p.actualizado DESC", &[],
+            |r| Ok(format!("- {} [{}] {} | {} lecciones, {} errores, {} decisiones, {} skills",
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(6)?, r.get::<_, i64>(5)?)));
+        Ok(lines(rows, "sin proyectos registrados"))
+    }
+
+    #[tool(description = "Ficha completa de un proyecto: datos, decisiones, lecciones, errores y skills usadas")]
+    fn proyecto_ficha(&self, Parameters(a): Parameters<FichaArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let p = a.nombre.clone();
+        let (ruta, stack, resumen, repo, url_prod, url_dev, url_docs, estado, creado): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String) =
+            db.query_row("SELECT ruta, stack, resumen, repo, url_prod, url_dev, url_docs, estado, creado FROM proyectos WHERE nombre=?1", params![p], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            }).map_err(|_| format!("proyecto '{}' no existe", a.nombre))?;
+
+        let mut out = vec![
+            format!("# {}", a.nombre),
+            format!("ruta: {} | stack: {} | estado: {} | desde: {}", ruta.unwrap_or_else(|| "-".into()), stack.unwrap_or_else(|| "-".into()), estado, creado),
+            format!("resumen: {}", resumen.unwrap_or_else(|| "-".into())),
+            format!("repo: {}", repo.unwrap_or_else(|| "-".into())),
+            format!("url prod: {} | dev: {} | docs: {}",
+                url_prod.unwrap_or_else(|| "-".into()),
+                url_dev.unwrap_or_else(|| "-".into()),
+                url_docs.unwrap_or_else(|| "-".into())),
+            String::new(), "## Endpoints / API".into(),
+        ];
+        out.push(lines(query_lines(&db,
+            "SELECT metodo, ruta, nombre, coalesce(descripcion,''), coalesce(auth,'-') FROM endpoints WHERE proyecto=?1 ORDER BY ruta",
+            &[&p], |r| Ok(format!("- {} {} = {} | {} | auth: {}",
+                r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?))), "sin endpoints registrados"));
+        out.push(String::new()); out.push("## Decisiones (como se hizo)".into());
+        out.push(lines(query_lines(&db,
+            "SELECT titulo, decision, coalesce(motivo,'-'), coalesce(alternativas,'-') FROM decisiones WHERE proyecto=?1 ORDER BY creado",
+            &[&p], |r| Ok(format!("- {}: {} (motivo: {}) (descartado: {})",
+                r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?))), "sin decisiones"));
+        out.push(String::new()); out.push("## Lecciones".into());
+        out.push(lines(query_lines(&db,
+            "SELECT titulo, leccion, coalesce(tags,'') FROM lecciones WHERE proyecto=?1 OR proyecto IS NULL ORDER BY confianza DESC, creado DESC",
+            &[&p], |r| Ok(format!("- {}: {} [{}]", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin lecciones"));
+        out.push(String::new()); out.push("## Errores".into());
+        out.push(lines(query_lines(&db,
+            "SELECT sintoma, ocurrencias, resuelto, coalesce(causa,'-'), coalesce(solucion,'-') FROM errores WHERE proyecto=?1 ORDER BY resuelto, ocurrencias DESC",
+            &[&p], |r| Ok(format!("- [{}] {} (x{}) causa: {} => fix: {}",
+                if r.get::<_,i64>(2)? == 1 { "resuelto" } else { "abierto" },
+                r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?))), "sin errores"));
+        out.push(String::new()); out.push("## Skills usadas".into());
+        out.push(lines(query_lines(&db,
+            "SELECT skill, coalesce(resultado,'-'), coalesce(nota,'') FROM skills_usadas WHERE proyecto=?1 ORDER BY creado DESC",
+            &[&p], |r| Ok(format!("- {} [{}] {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin skills"));
+        Ok(out.join("\n"))
+    }
+
+    #[tool(description = "Registra una decision de arquitectura o implementacion: que se hizo, por que y que se descarto")]
+    fn decision_registrar(&self, Parameters(a): Parameters<DecisionArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let previa: Option<i64> = db.query_row(
+            "SELECT id FROM decisiones WHERE proyecto=?1 AND titulo=?2",
+            params![a.proyecto, a.titulo], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let id = if let Some(id) = previa {
+            db.execute("UPDATE decisiones SET decision=?2, motivo=?3, alternativas=?4 WHERE id=?1",
+                params![id, a.decision, a.motivo, a.alternativas]).map_err(|e| e.to_string())?;
+            id
+        } else {
+            db.execute("INSERT INTO decisiones(proyecto, titulo, decision, motivo, alternativas) VALUES(?1,?2,?3,?4,?5)",
+                params![a.proyecto, a.titulo, a.decision, a.motivo, a.alternativas]).map_err(|e| e.to_string())?;
+            db.last_insert_rowid()
+        };
+        let contenido = format!("{} {} {}", a.titulo, a.decision, a.motivo.clone().unwrap_or_default());
+        fts_sync(&db, "decision", id, Some(&a.proyecto), &contenido).map_err(|e| e.to_string())?;
+        db.execute("UPDATE proyectos SET actualizado=datetime('now') WHERE nombre=?1", params![a.proyecto]).ok();
+        Ok(format!("decision #{} {} en '{}'", id, if previa.is_some() { "actualizada" } else { "registrada" }, a.proyecto))
+    }
+
+    #[tool(description = "Guarda una leccion reutilizable: que se aprendio, en que contexto y cuando aplica")]
+    fn leccion_guardar(&self, Parameters(a): Parameters<LeccionArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let confianza = a.confianza.unwrap_or(3).clamp(1, 5);
+        let previa: Option<i64> = db.query_row(
+            "SELECT id FROM lecciones WHERE proyecto IS ?1 AND titulo=?2",
+            params![a.proyecto, a.titulo], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let id = if let Some(id) = previa {
+            db.execute("UPDATE lecciones SET leccion=?2, contexto=coalesce(?3, contexto), tags=coalesce(?4, tags), confianza=?5 WHERE id=?1",
+                params![id, a.leccion, a.contexto, a.tags, confianza]).map_err(|e| e.to_string())?;
+            id
+        } else {
+            db.execute("INSERT INTO lecciones(proyecto, titulo, contexto, leccion, tags, confianza) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![a.proyecto, a.titulo, a.contexto, a.leccion, a.tags, confianza]).map_err(|e| e.to_string())?;
+            db.last_insert_rowid()
+        };
+        let contenido = format!("{} {} {} {}", a.titulo, a.contexto.clone().unwrap_or_default(), a.leccion, a.tags.clone().unwrap_or_default());
+        fts_sync(&db, "leccion", id, a.proyecto.as_deref(), &contenido).map_err(|e| e.to_string())?;
+        if let Some(p) = &a.proyecto {
+            db.execute("UPDATE proyectos SET actualizado=datetime('now') WHERE nombre=?1", params![p]).ok();
+        }
+        Ok(format!("leccion #{} {}", id, if previa.is_some() { "actualizada" } else { "guardada" }))
+    }
+
+    #[tool(description = "Registra un error con causa y solucion. Si ya existe el mismo sintoma y stack, incrementa ocurrencias")]
+    fn error_registrar(&self, Parameters(a): Parameters<ErrorArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let stack = a.stack.clone().unwrap_or_else(|| "general".to_string());
+        db.execute(
+            "INSERT INTO errores(sintoma, stack, causa, solucion, proyecto, resuelto) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(sintoma, stack) DO UPDATE SET
+               ocurrencias = ocurrencias + 1,
+               ultimo = datetime('now'),
+               causa = coalesce(excluded.causa, causa),
+               solucion = coalesce(excluded.solucion, solucion),
+               resuelto = max(resuelto, excluded.resuelto)",
+            params![a.sintoma, stack, a.causa, a.solucion, a.proyecto, if a.solucion.is_some() { 1 } else { 0 }],
+        ).map_err(|e| e.to_string())?;
+        let (id, ocurrencias, resuelto): (i64, i64, i64) = db.query_row(
+            "SELECT id, ocurrencias, resuelto FROM errores WHERE sintoma=?1 AND stack=?2",
+            params![a.sintoma, stack], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).map_err(|e| e.to_string())?;
+        let contenido = format!("{} {} {}", a.sintoma, a.causa.clone().unwrap_or_default(), a.solucion.clone().unwrap_or_default());
+        fts_sync(&db, "error", id, a.proyecto.as_deref(), &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("error #{} guardado (x{}, {})", id, ocurrencias, if resuelto == 1 { "resuelto" } else { "abierto" }))
+    }
+
+    #[tool(description = "Marca un error como resuelto y guarda la solucion final")]
+    fn error_resolver(&self, Parameters(a): Parameters<ResolverArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let stack = a.stack.unwrap_or_else(|| "general".to_string());
+        let n = db.execute(
+            "UPDATE errores SET resuelto=1, solucion=coalesce(?3, solucion), ultimo=datetime('now') WHERE sintoma=?1 AND stack=?2",
+            params![a.sintoma, stack, a.solucion],
+        ).map_err(|e| e.to_string())?;
+        if n == 0 { return Err("no existe ese error registrado".into()); }
+        Ok(format!("error marcado como resuelto ({} fila/s)", n))
+    }
+
+    #[tool(description = "Registra que skill se uso en un proyecto y si sirvio (util | parcial | inutil)")]
+    fn skill_registrar(&self, Parameters(a): Parameters<SkillArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let resultado = a.resultado.unwrap_or_else(|| "util".to_string());
+        if !["util", "parcial", "inutil"].contains(&resultado.as_str()) {
+            return Err("resultado debe ser util, parcial o inutil".into());
+        }
+        db.execute("INSERT INTO skills_usadas(skill, proyecto, resultado, nota) VALUES(?1,?2,?3,?4)",
+            params![a.skill, a.proyecto, resultado, a.nota]).map_err(|e| e.to_string())?;
+        let id = db.last_insert_rowid();
+        let contenido = format!("{} {} {}", a.skill, resultado, a.nota.clone().unwrap_or_default());
+        fts_sync(&db, "skill", id, a.proyecto.as_deref(), &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("skill '{}' registrada como {}", a.skill, resultado))
+    }
+
+    #[tool(description = "Ranking de skills por efectividad: cuales conviene usar y cuales no")]
+    fn skill_ranking(&self, Parameters(a): Parameters<RankingArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let rows = query_lines(&db,
+            "SELECT skill, count(*) usos,
+                    sum(case when resultado='util' then 1 else 0 end) utiles,
+                    sum(case when resultado='parcial' then 1 else 0 end) parciales,
+                    sum(case when resultado='inutil' then 1 else 0 end) inutiles,
+                    round(100.0*(sum(case when resultado='util' then 1 else 0 end) + 0.5*sum(case when resultado='parcial' then 1 else 0 end))/count(*),0) efectividad
+             FROM skills_usadas
+             WHERE (?1 IS NULL OR proyecto=?1)
+             GROUP BY skill ORDER BY efectividad DESC, usos DESC", &[&a.proyecto],
+            |r| Ok(format!("- {}: {}% en {} usos ({} util, {} parcial, {} inutil)",
+                r.get::<_,String>(0)?, r.get::<_,f64>(5)?, r.get::<_,i64>(1)?,
+                r.get::<_,i64>(2)?, r.get::<_,i64>(3)?, r.get::<_,i64>(4)?)));
+        Ok(match rows {
+            Ok(v) if v.is_empty() => "todavia no hay skills registradas".to_string(),
+            Ok(v) => format!("Ranking de skills (mejor primero):\n{}", v.join("\n")),
+            Err(e) => format!("error: {}", e),
+        })
+    }
+
+    #[tool(description = "Busca en toda la memoria: proyectos, decisiones, lecciones, errores y skills")]
+    fn memoria_buscar(&self, Parameters(a): Parameters<BuscarArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let q = fts_query(&a.consulta);
+        if q.is_empty() { return Ok("consulta vacia".into()); }
+        let limite = a.limite.unwrap_or(10).clamp(1, 50);
+        let rows = query_lines(&db,
+            "SELECT tipo, ref_id, coalesce(proyecto,''), snippet(memoria_fts, 3, '[', ']', '...', 16)
+             FROM memoria_fts
+             WHERE memoria_fts MATCH ?1
+               AND (?2 IS NULL OR tipo=?2)
+               AND (?3 IS NULL OR proyecto=?3)
+             ORDER BY bm25(memoria_fts) LIMIT ?4",
+            &[&q, &a.tipo, &a.proyecto, &limite],
+            |r| Ok(format!("[{} #{}] {}: {}", r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?)));
+        Ok(lines(rows, "sin coincidencias"))
+    }
+
+    #[tool(description = "Llena el contexto de un proyecto: datos, errores abiertos, decisiones, lecciones, endpoints y mejores skills. Si hay consulta, busca ademas en TODOS los proyectos")]
+    fn memoria_para_tarea(&self, Parameters(a): Parameters<TareaArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let q = a.consulta.as_deref().map(fts_query).filter(|s| !s.is_empty());
+
+        if let Some(p) = &a.proyecto {
+            let head: Option<(Option<String>, Option<String>, Option<String>)> = db.query_row(
+                "SELECT stack, resumen, ruta FROM proyectos WHERE nombre=?1", params![p],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
+            if let Some((stack, resumen, ruta)) = head {
+                out.push(format!("# contexto: {} [{}] {}", p, stack.unwrap_or_else(|| "-".into()), resumen.unwrap_or_else(|| "".into())));
+                if let Some(r) = ruta { out.push(format!("ruta: {}", r)); }
+            } else {
+                out.push(format!("# proyecto '{}' no registrado todavia", p));
+            }
+        }
+        out.push(String::new()); out.push("## Errores abiertos a evitar".into());
+        out.push(lines(query_lines(&db,
+            "SELECT sintoma, coalesce(solucion,'sin fix'), ocurrencias FROM errores
+             WHERE resuelto=0 AND (?1 IS NULL OR proyecto=?1) AND (?2 IS NULL OR stack=?2)
+             ORDER BY ocurrencias DESC LIMIT 5", &[&a.proyecto, &a.stack],
+            |r| Ok(format!("- x{} {} => {}", r.get::<_,i64>(2)?, r.get::<_,String>(0)?, r.get::<_,String>(1)?))), "ninguno"));
+
+        if let Some(q) = &q {
+            out.push(String::new()); out.push("## Lecciones y decisiones relevantes (todos los proyectos)".into());
+            out.push(lines(query_lines(&db,
+                "SELECT tipo, coalesce(proyecto,''), snippet(memoria_fts, 3, '[', ']', '...', 20)
+                 FROM memoria_fts WHERE memoria_fts MATCH ?1 AND tipo IN ('leccion','decision')
+                 ORDER BY bm25(memoria_fts) LIMIT 5", &[q],
+                |r| Ok(format!("- [{}] {}: {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "ninguna"));
+        } else if let Some(p) = &a.proyecto {
+            out.push(String::new()); out.push("## Decisiones del proyecto".into());
+            out.push(lines(query_lines(&db,
+                "SELECT titulo, decision, coalesce(motivo,'-') FROM decisiones WHERE proyecto=?1 ORDER BY creado DESC LIMIT 5",
+                &[p], |r| Ok(format!("- {}: {} (por que: {})",
+                    r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin decisiones"));
+            out.push(String::new()); out.push("## Lecciones del proyecto y generales".into());
+            out.push(lines(query_lines(&db,
+                "SELECT titulo, leccion, coalesce(tags,'') FROM lecciones WHERE proyecto=?1 OR proyecto IS NULL
+                 ORDER BY confianza DESC, creado DESC LIMIT 5", &[p],
+                |r| Ok(format!("- {}: {} [{}]", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin lecciones"));
+        }
+        if let Some(q) = &q {
+            out.push(String::new()); out.push("## Endpoints relevantes (todos los proyectos)".into());
+            out.push(lines(query_lines(&db,
+                "SELECT e.proyecto, e.metodo, e.ruta, coalesce(e.descripcion,'')
+                 FROM memoria_fts JOIN endpoints e ON e.id=memoria_fts.ref_id
+                 WHERE memoria_fts.tipo='endpoint' AND memoria_fts MATCH ?1
+                 ORDER BY bm25(memoria_fts) LIMIT 5", &[q],
+                |r| Ok(format!("- {} {} {} {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?))), "ninguno"));
+        }
+        out.push(String::new()); out.push("## Mejores skills".into());
+        out.push(lines(query_lines(&db,
+            "SELECT skill, round(100.0*(sum(case when resultado='util' then 1 else 0 end) + 0.5*sum(case when resultado='parcial' then 1 else 0 end))/count(*),0) ef, count(*) n
+             FROM skills_usadas GROUP BY skill ORDER BY ef DESC, n DESC LIMIT 3", &[],
+            |r| Ok(format!("- {} ({}% en {} usos)", r.get::<_,String>(0)?, r.get::<_,f64>(1)?, r.get::<_,i64>(2)?))), "sin datos"));
+        Ok(out.join("\n"))
+    }
+
+    #[tool(description = "Estadisticas globales: totales, errores que mas se repiten y proyectos activos")]
+    fn memoria_stats(&self) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for (tabla, etiqueta) in [("proyectos","proyectos"),("decisiones","decisiones"),("lecciones","lecciones"),("errores","errores"),("skills_usadas","skills")] {
+            let n: i64 = db.query_row(&format!("SELECT count(*) FROM {}", tabla), [], |r| r.get(0)).map_err(|e| e.to_string())?;
+            out.push(format!("{}: {}", etiqueta, n));
+        }
+        let abiertos: i64 = db.query_row("SELECT count(*) FROM errores WHERE resuelto=0", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        out.push(format!("errores abiertos: {}", abiertos));
+        out.push(String::new()); out.push("Errores recurrentes:".into());
+        let rows = query_lines(&db,
+            "SELECT sintoma, ocurrencias, coalesce(solucion,'-'), resuelto FROM errores ORDER BY ocurrencias DESC LIMIT 5", &[],
+            |r| Ok(format!("- x{} {} => {} [{}]", r.get::<_,i64>(1)?, r.get::<_,String>(0)?, r.get::<_,String>(2)?,
+                if r.get::<_,i64>(3)? == 1 { "resuelto" } else { "abierto" })));
+        out.push(lines(rows, "ninguno"));
+        Ok(out.join("\n"))
+    }
+
+    #[tool(description = "Registra o actualiza un endpoint de la API: metodo, ruta, request y response de ejemplo")]
+    fn endpoint_registrar(&self, Parameters(a): Parameters<EndpointArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let metodo = a.metodo.unwrap_or_else(|| "GET".into()).to_uppercase();
+        db.execute(
+            "INSERT INTO endpoints(proyecto, nombre, metodo, ruta, descripcion, request, response, auth)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(proyecto, metodo, ruta) DO UPDATE SET
+               nombre=excluded.nombre,
+               descripcion=coalesce(excluded.descripcion, descripcion),
+               request=coalesce(excluded.request, request),
+               response=coalesce(excluded.response, response),
+               auth=coalesce(excluded.auth, auth),
+               actualizado=datetime('now')",
+            params![a.proyecto, a.nombre, metodo, a.ruta, a.descripcion, a.request, a.response, a.auth],
+        ).map_err(|e| e.to_string())?;
+        let id: i64 = db.query_row(
+            "SELECT id FROM endpoints WHERE proyecto=?1 AND metodo=?2 AND ruta=?3",
+            params![a.proyecto, metodo, a.ruta], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let base: Option<String> = db.query_row(
+            "SELECT coalesce(url_prod, url_dev) FROM proyectos WHERE nombre=?1",
+            params![a.proyecto], |r| r.get(0)).unwrap_or(None);
+        let full = if a.ruta.starts_with("http") {
+            a.ruta.clone()
+        } else {
+            format!("{}{}", base.unwrap_or_default(), a.ruta)
+        };
+        let contenido = format!("{} {} {} {} {}", a.nombre, metodo, a.ruta, a.descripcion.clone().unwrap_or_default(), a.response.clone().unwrap_or_default());
+        fts_sync(&db, "endpoint", id, Some(&a.proyecto), &contenido).map_err(|e| e.to_string())?;
+        db.execute("UPDATE proyectos SET actualizado=datetime('now') WHERE nombre=?1", params![a.proyecto]).ok();
+        Ok(format!("endpoint #{} guardado: {} {}", id, metodo, full))
+    }
+
+    #[tool(description = "Lista los endpoints de un proyecto con su URL completa, auth y descripcion")]
+    fn endpoint_listar(&self, Parameters(a): Parameters<EndpointsArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let filtro = a.filtro.map(|f| format!("%{}%", f));
+        let rows = query_lines(&db,
+            "SELECT e.metodo, e.ruta, e.nombre, coalesce(e.descripcion,''), coalesce(e.auth,'-'),
+                    coalesce(p.url_prod, p.url_dev, '')
+             FROM endpoints e LEFT JOIN proyectos p ON p.nombre=e.proyecto
+             WHERE e.proyecto=?1
+               AND (?2 IS NULL OR e.ruta LIKE ?2 OR e.nombre LIKE ?2 OR e.metodo LIKE ?2)
+             ORDER BY e.ruta", &[&a.proyecto, &filtro],
+            |r| {
+                let ruta: String = r.get(1)?;
+                let base: String = r.get(5)?;
+                let full = if ruta.starts_with("http") { ruta.clone() } else { format!("{}{}", base, ruta) };
+                Ok(format!("- {} {} = {} | {} | auth: {}", r.get::<_,String>(0)?, full, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?))
+            });
+        Ok(lines(rows, "sin endpoints registrados para ese proyecto"))
+    }
+
+    #[tool(description = "Importa un proyecto desde una carpeta: detecta stack por manifiestos y lo registra si no existe")]
+    fn proyecto_importar(&self, Parameters(a): Parameters<ImportarArgs>) -> Result<String, String> {
+        let dir = Path::new(&a.ruta);
+        if !dir.is_dir() { return Err(format!("no es una carpeta: {}", a.ruta)); }
+        let nombre = dir.file_name().and_then(|s| s.to_str()).unwrap_or("proyecto").to_string();
+        let mut stack: Vec<String> = Vec::new();
+
+        // Escanea el root y un nivel de subcarpetas (monorepos: frontend/backend/mobile)
+        let mut dirs: Vec<std::path::PathBuf> = vec![dir.to_path_buf()];
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                    if !["node_modules", ".git", "target", "dist", "build", ".next", "vendor", ".venv", "__pycache__"].contains(&n.as_str()) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        }
+        let has = |f: &str| dirs.iter().any(|d| d.join(f).exists());
+        let first_file = |f: &str| dirs.iter().find_map(|d| std::fs::read_to_string(d.join(f)).ok());
+
+        if has("package.json") {
+            stack.push("Node".into());
+            let raw = dirs.iter().filter_map(|d| std::fs::read_to_string(d.join("package.json")).ok()).collect::<Vec<_>>().join("\n").to_lowercase();
+            for (k, v) in [("\"next\"","Next.js"),("\"react\"","React"),("\"vue\"","Vue"),("\"svelte\"","Svelte"),("express","Express"),("electron","Electron"),("expo","Expo"),("nestjs","NestJS"),("prisma","Prisma"),("mongoose","MongoDB"),("pg\"","Postgres")] {
+                if raw.contains(k) { stack.push(v.into()); }
+            }
+        }
+        if has("angular.json") { stack.push("Angular".into()); }
+        if has("Cargo.toml") { stack.push("Rust".into()); }
+        if has("go.mod") { stack.push("Go".into()); }
+        if has("pyproject.toml") || has("requirements.txt") { stack.push("Python".into()); }
+        if has("composer.json") { stack.push("PHP".into()); }
+        if has("pubspec.yaml") { stack.push("Flutter".into()); }
+        if has("Dockerfile") || has("docker-compose.yml") { stack.push("Docker".into()); }
+        if dirs.iter().any(|d| std::fs::read_dir(d).ok().map(|it| it.filter_map(|e| e.ok()).any(|e| { let n = e.file_name().to_string_lossy().to_lowercase(); n.ends_with(".csproj") || n.ends_with(".sln") })).unwrap_or(false)) {
+            stack.push(".NET".into());
+        }
+        stack.sort(); stack.dedup();
+        let _ = &first_file;
+        if stack.is_empty() { stack.push("desconocido".into()); }
+        let stack = stack.join(" + ");
+        let repo = std::fs::read_to_string(dir.join(".git").join("config")).ok()
+            .and_then(|c| c.lines().find(|l| l.contains("url =")).map(|l| l.split("url =").nth(1).unwrap_or("").trim().to_string()));
+
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let existe: i64 = db.query_row("SELECT count(*) FROM proyectos WHERE nombre=?1", params![nombre], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if existe > 0 { return Ok(format!("'{}' ya estaba registrado (sin cambios)", nombre)); }
+        db.execute("INSERT INTO proyectos(nombre, ruta, stack, resumen, repo) VALUES(?1,?2,?3,'importado, completar resumen',?4)",
+            params![nombre, a.ruta, stack, repo]).map_err(|e| e.to_string())?;
+        let id = db.last_insert_rowid();
+        fts_sync(&db, "proyecto", id, Some(&nombre), &format!("{} {}", nombre, stack)).map_err(|e| e.to_string())?;
+        Ok(format!("importado: {} [{}]", nombre, stack))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Memoria {}
+
+fn db_path() -> String {
+    if let Ok(p) = std::env::var("MEMORIA_DB") { return p; }
+    if Path::new("/data").is_dir() { return "/data/memoria.db".to_string(); }
+    std::env::current_exe().ok()
+        .and_then(|p| p.parent().map(|d| d.join("memoria.db")))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "memoria.db".to_string())
+}
+
+async fn health() -> &'static str { "ok" }
+
+async fn auth_middleware(
+    State(token): State<Arc<String>>,
+    headers: HeaderMap,
+    request: Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Result<Response, StatusCode> {
+    let ok = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|v| v == token.as_str())
+        .unwrap_or(false);
+    if ok { Ok(next.run(request).await) } else { Err(StatusCode::UNAUTHORIZED) }
+}
+
+async fn serve_http(path: String) -> anyhow::Result<()> {
+    let token = std::env::var("MCP_TOKEN")
+        .map_err(|_| anyhow::anyhow!("MCP_TOKEN es obligatorio en modo --http"))?;
+    if token.is_empty() {
+        return Err(anyhow::anyhow!("MCP_TOKEN no puede estar vacio"));
+    }
+    let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".into());
+    let addr: std::net::SocketAddr = addr.parse()?;
+
+    let mcp: StreamableHttpService<Memoria, LocalSessionManager> = StreamableHttpService::new(
+        move || Memoria::new(&path).map_err(|e| std::io::Error::other(e.to_string())),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default(),
+    );
+    let protegido = Router::new()
+        .route_service("/mcp", mcp)
+        .layer(middleware::from_fn_with_state(Arc::new(token), auth_middleware));
+    let app = Router::new()
+        .route("/health", get(health))
+        .merge(protegido);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("jorgito HTTP escuchando en {} (/mcp)", addr);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+        .await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+
+    let path = db_path();
+    tracing::info!("memoria en {}", path);
+
+    if std::env::args().any(|a| a == "--http") {
+        serve_http(path).await?;
+    } else {
+        let service = Memoria::new(&path)?.serve(stdio()).await?;
+        service.waiting().await?;
+    }
+    Ok(())
+}

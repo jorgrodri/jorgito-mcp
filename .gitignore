@@ -1,0 +1,9 @@
+target/
+bin/*.exe
+*.db
+*.db-wal
+*.db-shm
+seed.*
+test.*
+list.*
+probe.*
