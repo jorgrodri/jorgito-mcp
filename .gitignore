@@ -7,3 +7,4 @@ seed.*
 test.*
 list.*
 probe.*
+.env
