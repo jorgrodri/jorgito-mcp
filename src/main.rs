@@ -767,10 +767,17 @@ async fn serve_http(path: String) -> anyhow::Result<()> {
     let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".into());
     let addr: std::net::SocketAddr = addr.parse()?;
 
+    let hosts: Vec<String> = std::env::var("MCP_ALLOWED_HOSTS")
+        .unwrap_or_else(|_| "localhost,127.0.0.1,::1".into())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let mcp: StreamableHttpService<Memoria, LocalSessionManager> = StreamableHttpService::new(
         move || Memoria::new(&path).map_err(|e| std::io::Error::other(e.to_string())),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        StreamableHttpServerConfig::default().with_allowed_hosts(hosts),
     );
     let protegido = Router::new()
         .route_service("/mcp", mcp)

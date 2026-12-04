@@ -10,6 +10,7 @@ services:
       MEMORIA_DB: /data/memoria.db
       BIND_ADDR: 0.0.0.0:3000
       MCP_TOKEN: ${MCP_TOKEN:?Definí MCP_TOKEN en .env}
+      MCP_ALLOWED_HOSTS: services-shared-mcpjorgito-y4axt9-08e86b-185-176-254-166.sslip.io
       RUST_LOG: info
     volumes:
       - memoria_data:/data

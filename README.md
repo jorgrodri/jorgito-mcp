@@ -80,7 +80,7 @@ En HTTP la ruta es `/mcp`, exige `Authorization: Bearer $MCP_TOKEN` y expone `/h
 
 1. Subí este repo a GitHub.
 2. Dokploy → **New Application** → Source: **Git** → repo, rama `main`, build type **Docker Compose** (usa `docker-compose.yml`, que ya crea el volumen `memoria_data`). Si elegís Dockerfile, agregá un volumen persistente en `/data`.
-3. Environment: `MCP_TOKEN` (obligatorio), `MEMORIA_DB=/data/memoria.db`, `BIND_ADDR=0.0.0.0:3000`.
+3. Environment: `MCP_TOKEN` (obligatorio), `MCP_ALLOWED_HOSTS` (dominio público, separado por comas), `MEMORIA_DB=/data/memoria.db`, `BIND_ADDR=0.0.0.0:3000`. Sin `MCP_ALLOWED_HOSTS` solo se aceptan hosts locales (protección anti-DNS-rebinding).
 4. Dominio + SSL automático en Dokploy. El healthcheck apunta a `/health`.
 5. Los datos sobreviven a reinicios y redeploys porque la DB está en `/data`.
 
