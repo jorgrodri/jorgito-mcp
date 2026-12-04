@@ -171,6 +171,14 @@ pub struct EndpointsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SemanticaArgs {
+    /// Texto libre: se busca por significado, no solo por palabras exactas
+    pub consulta: String,
+    /// Maximo de resultados (default 5, maximo 10)
+    pub limite: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImportarArgs {
     /// Ruta de una carpeta de proyecto
     pub ruta: String,
@@ -315,6 +323,67 @@ impl Memoria {
             tool_router: Self::tool_router(),
         })
     }
+}
+
+
+fn norm(s: &str) -> String {
+    s.to_lowercase().chars().map(|c| match c {
+        'á'|'à'|'ä'|'â'|'ã' => 'a', 'é'|'è'|'ë'|'ê' => 'e',
+        'í'|'ì'|'ï'|'î' => 'i', 'ó'|'ò'|'ö'|'ô'|'õ' => 'o',
+        'ú'|'ù'|'ü'|'û' => 'u', 'ñ' => 'n', 'ç' => 'c',
+        _ => c,
+    }).filter(|c| c.is_alphanumeric() || *c == ' ').collect::<String>()
+       .split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn expandir(q: &str) -> Vec<String> {
+    let mut out: Vec<String> = q.split_whitespace().map(|s| s.to_string()).collect();
+    const SIN: &[(&str, &[&str])] = &[
+        ("error", &["fallo", "bug", "excepcion", "problema", "crash", "falla"]),
+        ("api", &["endpoint", "ruta", "http", "rest", "servicio"]),
+        ("guardar", &["persistir", "almacenar", "db", "sqlite", "memoria"]),
+        ("lento", &["lentitud", "performance", "rendimiento", "lencia", "tiempo"]),
+        ("login", &["autenticar", "auth", "token", "sesion", "jwt"]),
+        ("base", &["datos", "postgres", "sql", "consulta", "tabla"]),
+        ("deploy", &["despliegue", "dokploy", "docker", "servidor", "vps"]),
+        ("pantalla", &["ui", "frontend", "vista", "interfaz", "componente"]),
+        ("probar", &["test", "prueba", "verificar", "testing"]),
+        ("pago", &["billing", "factura", "cobro", "stripe"]),
+    ];
+    for w in q.split_whitespace() {
+        for (k, sin) in SIN {
+            if k.starts_with(w) || w.starts_with(k) || sin.iter().any(|s| s.starts_with(w)) {
+                for s in *sin { out.push((*s).to_string()); }
+            }
+        }
+    }
+    out.sort(); out.dedup(); out
+}
+
+fn trigramas(s: &str) -> std::collections::HashSet<String> {
+    let t: Vec<char> = s.chars().collect();
+    if t.len() < 3 { return std::collections::HashSet::new(); }
+    (0..t.len()-2).map(|i| t[i..i+3].iter().collect::<String>()).collect()
+}
+
+fn similitud(a: &str, b: &str) -> f64 {
+    let aa: Vec<&str> = a.split_whitespace().collect();
+    let bb: Vec<&str> = b.split_whitespace().collect();
+    if aa.is_empty() || bb.is_empty() { return 0.0; }
+    let common = aa.iter().filter(|w| bb.contains(w)).count();
+    let jaccard = common as f64 / aa.iter().chain(bb.iter()).collect::<std::collections::HashSet<_>>().len() as f64;
+    let ta = trigramas(a); let tb = trigramas(b);
+    let inter = ta.intersection(&tb).count() as f64;
+    let uni = ta.union(&tb).count().max(1) as f64;
+    0.55 * jaccard + 0.45 * (inter / uni)
+}
+
+fn coseno(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let dot: f64 = (0..n).map(|i| a[i] * b[i]).sum();
+    let na: f64 = a.iter().map(|x| x*x).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| x*x).sum::<f64>().sqrt();
+    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) }
 }
 
 #[tool_router]
@@ -669,6 +738,62 @@ impl Memoria {
                 Ok(format!("- {} {} = {} | {} | auth: {}", r.get::<_,String>(0)?, full, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?))
             });
         Ok(lines(rows, "sin endpoints registrados para ese proyecto"))
+    }
+
+
+    #[tool(description = "Busqueda semantica: encuentra por significado usando embeddings (si estan configurados) o expansion de sinonimos + similitud offline. Devuelve pocas lineas para ahorrar tokens")]
+    async fn memoria_buscar_semantica(&self, Parameters(a): Parameters<SemanticaArgs>) -> Result<String, String> {
+        let limite = a.limite.unwrap_or(5).clamp(1, 10) as usize;
+        let mut filas: Vec<(String, i64, String, String)> = Vec::new();
+        {
+            let db = self.db.lock().map_err(|e| e.to_string())?;
+            let mut st = db.prepare("SELECT tipo, ref_id, coalesce(proyecto,''), contenido FROM memoria_fts LIMIT 500")
+                .map_err(|e| e.to_string())?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?;
+            for row in it { filas.push(row.map_err(|e| e.to_string())?); }
+        }
+        if filas.is_empty() { return Ok("sin memorias guardadas".into()); }
+
+        let base_url = std::env::var("EMBEDDING_BASE_URL").ok();
+        let api_key = std::env::var("EMBEDDING_API_KEY").ok();
+        let mut scored: Vec<(f64, String, i64, String, String)> = Vec::new();
+
+        if let (Some(base), Some(key)) = (base_url, api_key) {
+            let cliente = reqwest::Client::new();
+            let mut textos = vec![a.consulta.clone()];
+            textos.extend(filas.iter().map(|f| f.3.clone()));
+            let modelo = std::env::var("EMBEDDING_MODEL").unwrap_or_else(|_| "text-embedding-3-small".into());
+            let resp = cliente
+                .post(format!("{}/embeddings", base.trim_end_matches('/')))
+                .bearer_auth(key)
+                .json(&serde_json::json!({ "model": modelo, "input": textos }))
+                .send().await.map_err(|e| format!("embeddings: {}", e))?;
+            let json: serde_json::Value = resp.json().await.map_err(|e| format!("embeddings json: {}", e))?;
+            let datos = json.get("data").and_then(|d| d.as_array())
+                .ok_or_else(|| "respuesta de embeddings sin data".to_string())?;
+            let vecs: Vec<Vec<f64>> = datos.iter().filter_map(|d| d.get("embedding").and_then(|e| e.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())).collect();
+            if vecs.len() == filas.len() + 1 {
+                let qv = &vecs[0];
+                for (i, f) in filas.iter().enumerate() {
+                    scored.push((coseno(qv, &vecs[i+1]), f.0.clone(), f.1, f.2.clone(), f.3.clone()));
+                }
+            }
+        }
+        if scored.is_empty() {
+            let qn = norm(&expandir(&norm(&a.consulta)).join(" "));
+            for f in &filas {
+                let score = similitud(&qn, &norm(&f.3));
+                scored.push((score, f.0.clone(), f.1, f.2.clone(), f.3.clone()));
+            }
+        }
+        scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+        let out: Vec<String> = scored.into_iter().take(limite).filter(|x| x.0 > 0.0).map(|x| {
+            let texto = x.4.chars().take(140).collect::<String>();
+            format!("[{:.2}] {} #{} {}: {}", x.0, x.1, x.2, if x.3.is_empty() { "general" } else { &x.3 }, texto)
+        }).collect();
+        Ok(lines(Ok(out), "sin coincidencias semanticas"))
     }
 
     #[tool(description = "Importa un proyecto desde una carpeta: detecta stack por manifiestos y lo registra si no existe")]
