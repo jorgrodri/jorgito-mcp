@@ -726,12 +726,20 @@ impl Memoria {
         if !["util", "parcial", "inutil"].contains(&resultado.as_str()) {
             return Err("resultado debe ser util, parcial o inutil".into());
         }
-        db.execute("INSERT INTO skills_usadas(skill, proyecto, resultado, nota) VALUES(?1,?2,?3,?4)",
-            params![a.skill, a.proyecto, resultado, a.nota]).map_err(|e| e.to_string())?;
-        let id = db.last_insert_rowid();
+        let previo: Option<i64> = db.query_row(
+            "SELECT id FROM skills_usadas WHERE skill=?1 AND proyecto IS ?2 AND resultado=?3 AND nota IS ?4 AND date(creado)=date('now') ORDER BY id DESC LIMIT 1",
+            params![a.skill, a.proyecto, resultado, a.nota], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let id = if let Some(id) = previo {
+            db.execute("UPDATE skills_usadas SET creado=datetime('now') WHERE id=?1", params![id]).map_err(|e| e.to_string())?;
+            id
+        } else {
+            db.execute("INSERT INTO skills_usadas(skill, proyecto, resultado, nota) VALUES(?1,?2,?3,?4)",
+                params![a.skill, a.proyecto, resultado, a.nota]).map_err(|e| e.to_string())?;
+            db.last_insert_rowid()
+        };
         let contenido = format!("{} {} {}", a.skill, resultado, a.nota.clone().unwrap_or_default());
         fts_sync(&db, "skill", id, a.proyecto.as_deref(), &contenido).map_err(|e| e.to_string())?;
-        Ok(format!("skill '{}' registrada como {}", a.skill, resultado))
+        Ok(format!("skill '{}' {} como {}", a.skill, if previo.is_some() { "ya estaba" } else { "registrada" }, resultado))
     }
 
     #[tool(description = "Ranking de skills por efectividad: cuales conviene usar y cuales no")]
@@ -898,6 +906,37 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
              FROM skills_usadas GROUP BY skill ORDER BY ef DESC, n DESC LIMIT 3", &[],
             |r| Ok(format!("- {} ({}% en {} usos)", r.get::<_,String>(0)?, r.get::<_,f64>(1)?, r.get::<_,i64>(2)?))), "sin datos"));
         Ok(out.join("\n"))
+    }
+
+    #[tool(description = "Elimina duplicados exactos (misma clave natural) dejando la entrada mas antigua; idempotente")]
+    fn memoria_dedupe(&self) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut borrados: Vec<String> = Vec::new();
+        let mut limpiar = |tipo: &str, tabla: &str, clave: &str, cols: &str, keyfn: fn(&rusqlite::Row) -> rusqlite::Result<String>| -> Result<(), String> {
+            let sql = format!("SELECT id, {} FROM {}", cols, tabla);
+            let mut st = db.prepare(&sql).map_err(|e| e.to_string())?;
+            let it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, keyfn(r)?))).map_err(|e| e.to_string())?;
+            let mut vistos: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            let mut duplicados: Vec<i64> = Vec::new();
+            for row in it {
+                let (id, k) = row.map_err(|e| e.to_string())?;
+                if vistos.insert(k.clone(), id).is_some() { duplicados.push(id); }
+            }
+            for id in duplicados {
+                db.execute(&format!("DELETE FROM memoria_fts WHERE tipo=?1 AND ref_id=?2"), params![tipo, id]).ok();
+                db.execute(&format!("DELETE FROM {} WHERE id=?1", tabla), params![id]).map_err(|e| e.to_string())?;
+                borrados.push(format!("{} #{}", tipo, id));
+            }
+            let _ = clave;
+            Ok(())
+        };
+        limpiar("decision", "decisiones", "proyecto+titulo", "coalesce(proyecto,''), titulo", |r| Ok(format!("{}|{}", r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+        limpiar("leccion", "lecciones", "proyecto+titulo", "coalesce(proyecto,''), titulo", |r| Ok(format!("{}|{}", r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+        limpiar("error", "errores", "sintoma+stack", "sintoma, coalesce(stack,'')", |r| Ok(format!("{}|{}", r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+        limpiar("skill", "skills_usadas", "skill+proyecto+resultado+nota", "skill, coalesce(proyecto,''), coalesce(resultado,''), coalesce(nota,'')", |r| Ok(format!("{}|{}|{}|{}", r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?)))?;
+        limpiar("cambio", "cambios", "proyecto+resumen+dia", "proyecto, resumen, date(creado)", |r| Ok(format!("{}|{}|{}", r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?)))?;
+        limpiar("endpoint", "endpoints", "proyecto+metodo+ruta", "proyecto, metodo, ruta", |r| Ok(format!("{}|{}|{}", r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?)))?;
+        Ok(if borrados.is_empty() { "sin duplicados".into() } else { format!("eliminados {}: {}", borrados.len(), borrados.join(", ")) })
     }
 
     #[tool(description = "Estadisticas globales: totales, errores que mas se repiten y proyectos activos")]
