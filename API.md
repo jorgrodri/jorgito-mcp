@@ -42,7 +42,7 @@ curl -X POST https://TU-DOMINIO/mcp \
 `proyecto_registrar` (con `proyecto_padre` y `tipo`), `proyecto_listar`, `proyecto_ficha`, `proyecto_importar`, `proyecto_vincular`,
 `endpoint_registrar`, `endpoint_listar`, `decision_registrar`, `leccion_guardar`,
 `error_registrar`, `error_resolver`, `skill_registrar`, `skill_ranking`,
-`memoria_para_tarea` (contexto COMPLETO del sistema: cada parte con repo/API/errores/decisiones/lecciones/skills), `memoria_buscar`, `memoria_buscar_semantica` (embeddings / fallback offline, máx. 5 líneas), `memoria_para_tarea`, `memoria_stats`, `error_eliminar` (limpieza).
+`cambio_registrar` (historial append-only de cambios), `memoria_para_tarea` (contexto COMPLETO del sistema: cada parte con repo/API/errores/decisiones/lecciones/skills), `memoria_buscar`, `memoria_buscar_semantica` (embeddings / fallback offline, máx. 5 líneas), `memoria_para_tarea`, `memoria_stats`, `error_eliminar` (limpieza).
 
 ## Variables de entorno
 
@@ -90,7 +90,7 @@ docker cp ./memoria.db jorgito:/data/memoria.db      # restore (con la app parad
 Plugin `~/.config/opencode/plugins/jorgito-memory` registrado en `opencode.json`:
 - `tool.execute.after` guarda errores de herramientas en la memoria vía HTTP directo.
 - `session.idle` guarda un resumen corto de la última respuesta.
-No consume tokens del agente: el plugin llama al MCP por `fetch`.
+No consume tokens del agente: el plugin llama al MCP por `fetch`. En `session.idle` registra un `cambio_registrar` (historial), no una lección: las lecciones son para reglas duraderas.
 
 ## Mejoras sugeridas (priorizadas)
 

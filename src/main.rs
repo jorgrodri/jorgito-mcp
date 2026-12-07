@@ -119,6 +119,18 @@ pub struct SkillArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CambioArgs {
+    /// Proyecto donde ocurrio el cambio
+    pub proyecto: String,
+    /// Que se cambio, en una o dos lineas
+    pub resumen: String,
+    /// Archivos o areas tocadas (opcional)
+    pub archivos: Option<String>,
+    /// Impacto o resultado (opcional)
+    pub impacto: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct VincularArgs {
     /// Proyecto hijo
     pub hijo: String,
@@ -308,6 +320,13 @@ impl Memoria {
               creado TEXT DEFAULT (datetime('now')),
               ultimo TEXT DEFAULT (datetime('now')),
               UNIQUE(sintoma, stack)
+            );
+            CREATE TABLE IF NOT EXISTS cambios(
+              id INTEGER PRIMARY KEY,
+              proyecto TEXT NOT NULL,
+              resumen TEXT NOT NULL,
+              archivos TEXT, impacto TEXT,
+              creado TEXT DEFAULT (datetime('now'))
             );
             CREATE TABLE IF NOT EXISTS skills_usadas(
               id INTEGER PRIMARY KEY,
@@ -502,6 +521,10 @@ impl Memoria {
             &[&p], |r| Ok(format!("- [{}] {} (x{}) causa: {} => fix: {}",
                 if r.get::<_,i64>(2)? == 1 { "resuelto" } else { "abierto" },
                 r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?))), "sin errores"));
+        out.push(String::new()); out.push("## Cambios recientes".into());
+        out.push(lines(query_lines(&db,
+            "SELECT substr(resumen,1,180), coalesce(impacto,'') FROM cambios WHERE proyecto=?1 ORDER BY creado DESC, id DESC LIMIT 5",
+            &[&p], |r| Ok(format!("- {} {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?))), "sin cambios"));
         out.push(String::new()); out.push("## Skills usadas".into());
         out.push(lines(query_lines(&db,
             "SELECT skill, coalesce(resultado,'-'), coalesce(nota,'') FROM skills_usadas WHERE proyecto=?1 ORDER BY creado DESC",
@@ -589,6 +612,26 @@ impl Memoria {
         Ok(format!("error marcado como resuelto ({} fila/s)", n))
     }
 
+
+    #[tool(description = "Registra un cambio realizado en un proyecto (historial append-only, se consulta en el contexto)")]
+    fn cambio_registrar(&self, Parameters(a): Parameters<CambioArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let previo: Option<i64> = db.query_row(
+            "SELECT id FROM cambios WHERE proyecto=?1 AND resumen=?2 AND date(creado)=date('now')",
+            params![a.proyecto, a.resumen], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let id = if let Some(id) = previo {
+            db.execute("UPDATE cambios SET creado=datetime('now'), archivos=coalesce(?3,archivos), impacto=coalesce(?4,impacto) WHERE id=?1",
+                params![id, a.archivos, a.impacto]).map_err(|e| e.to_string())?;
+            id
+        } else {
+            db.execute("INSERT INTO cambios(proyecto, resumen, archivos, impacto) VALUES(?1,?2,?3,?4)",
+                params![a.proyecto, a.resumen, a.archivos, a.impacto]).map_err(|e| e.to_string())?;
+            db.last_insert_rowid()
+        };
+        let contenido = format!("{} {} {}", a.resumen, a.archivos.clone().unwrap_or_default(), a.impacto.clone().unwrap_or_default());
+        fts_sync(&db, "cambio", id, Some(&a.proyecto), &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("cambio #{} registrado en '{}'", id, a.proyecto))
+    }
 
     #[tool(description = "Vincula un proyecto como parte de otro sistema (padre/hijo) para que el contexto traiga lo de ambos")]
     fn proyecto_vincular(&self, Parameters(a): Parameters<VincularArgs>) -> Result<String, String> {
@@ -717,6 +760,12 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             r.get::<_,String>(0)?, r.get::<_,i64>(2)?, r.get::<_,String>(1)?)))?;
     out.push(format!("Errores: {}", lines(Ok(errs), "-")));
 
+    let cam = query_lines(db,
+        "SELECT substr(resumen,1,160), coalesce(impacto,'') FROM cambios WHERE proyecto=?1 ORDER BY creado DESC, id DESC LIMIT ?2",
+        &[&n, &l],
+        |r| Ok(format!("{} {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?;
+    out.push(format!("Cambios: {}", lines(Ok(cam), "-")));
+
     let sk = query_lines(db,
         "SELECT skill, coalesce(resultado,'-'), coalesce(nota,'') FROM skills_usadas WHERE proyecto=?1 ORDER BY creado DESC LIMIT ?2",
         &[&n, &l],
@@ -773,7 +822,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             out.push(String::new()); out.push("## Coincidencias en otros proyectos".into());
             out.push(lines(query_lines(&db,
                 "SELECT tipo, coalesce(proyecto,''), snippet(memoria_fts, 3, '[', ']', '...', 16)
-                 FROM memoria_fts WHERE memoria_fts MATCH ?1 AND tipo IN ('leccion','decision','endpoint')
+                 FROM memoria_fts WHERE memoria_fts MATCH ?1 AND tipo IN ('leccion','decision','endpoint','cambio')
                  ORDER BY bm25(memoria_fts) LIMIT 5", &[q],
                 |r| Ok(format!("- [{}] {}: {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "ninguna"));
         }
@@ -790,7 +839,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
     fn memoria_stats(&self) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for (tabla, etiqueta) in [("proyectos","proyectos"),("decisiones","decisiones"),("lecciones","lecciones"),("errores","errores"),("skills_usadas","skills")] {
+        for (tabla, etiqueta) in [("proyectos","proyectos"),("decisiones","decisiones"),("lecciones","lecciones"),("errores","errores"),("cambios","cambios"),("skills_usadas","skills")] {
             let n: i64 = db.query_row(&format!("SELECT count(*) FROM {}", tabla), [], |r| r.get(0)).map_err(|e| e.to_string())?;
             out.push(format!("{}: {}", etiqueta, n));
         }
