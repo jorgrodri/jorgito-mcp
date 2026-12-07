@@ -119,6 +119,45 @@ pub struct SkillArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeployArgs {
+    pub proyecto: String,
+    /// plataforma: dokploy | docker | local | otro
+    pub plataforma: String,
+    /// Que se desplego (rama, commit, servicio)
+    pub que: String,
+    /// Dominio o URL publica (opcional)
+    pub dominio: Option<String>,
+    /// Comando o pasos del deploy (opcional)
+    pub comando: Option<String>,
+    /// Resultado: ok | fallido | parcial
+    pub resultado: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VariableArgs {
+    pub proyecto: String,
+    /// Nombre de la variable
+    pub nombre: String,
+    /// Valor SOLO si no es secreto (URL, IP, puerto). Para tokens/secrets dejar vacio.
+    pub valor: Option<String>,
+    pub proposito: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BuildArgs {
+    pub proyecto: String,
+    /// Comando de build o arranque
+    pub comando: String,
+    /// Para que sirve
+    pub proposito: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SoloProyectoArgs {
+    pub proyecto: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct BriefArgs {
     /// Proyecto (si tiene partes, trae el brief de cada una)
     pub proyecto: String,
@@ -357,6 +396,20 @@ impl Memoria {
               ultimo TEXT DEFAULT (datetime('now')),
               UNIQUE(sintoma, stack)
             );
+            CREATE TABLE IF NOT EXISTS deploys(
+              id INTEGER PRIMARY KEY, proyecto TEXT NOT NULL, plataforma TEXT NOT NULL,
+              que TEXT NOT NULL, dominio TEXT, comando TEXT, resultado TEXT,
+              creado TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS variables_entorno(
+              id INTEGER PRIMARY KEY, proyecto TEXT NOT NULL, nombre TEXT NOT NULL,
+              valor TEXT, proposito TEXT, creado TEXT DEFAULT (datetime('now')),
+              UNIQUE(proyecto, nombre)
+            );
+            CREATE TABLE IF NOT EXISTS builds(
+              id INTEGER PRIMARY KEY, proyecto TEXT NOT NULL, comando TEXT NOT NULL,
+              proposito TEXT, creado TEXT DEFAULT (datetime('now'))
+            );
             CREATE TABLE IF NOT EXISTS global_ctx(
               id INTEGER PRIMARY KEY,
               categoria TEXT NOT NULL,
@@ -566,6 +619,18 @@ impl Memoria {
             &[&p], |r| Ok(format!("- [{}] {} (x{}) causa: {} => fix: {}",
                 if r.get::<_,i64>(2)? == 1 { "resuelto" } else { "abierto" },
                 r.get::<_,String>(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(3)?, r.get::<_,String>(4)?))), "sin errores"));
+        out.push(String::new()); out.push("## Deploy".into());
+        out.push(lines(query_lines(&db,
+            "SELECT plataforma, que, coalesce(dominio,'-'), coalesce(resultado,'-'), date(creado) FROM deploys WHERE proyecto=?1 ORDER BY creado DESC",
+            &[&p], |r| Ok(format!("- [{}] {} | {} | {} | {}", r.get::<_,String>(3)?, r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(4)?))), "sin deploys"));
+        out.push(String::new()); out.push("## Variables de entorno (nombres y valores no secretos)".into());
+        out.push(lines(query_lines(&db,
+            "SELECT nombre, CASE WHEN valor IS NULL OR valor='' THEN '(secreto: valor no guardado)' ELSE valor END, coalesce(proposito,'-') FROM variables_entorno WHERE proyecto=?1 ORDER BY nombre",
+            &[&p], |r| Ok(format!("- {}={} | {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin variables"));
+        out.push(String::new()); out.push("## Build / arranque".into());
+        out.push(lines(query_lines(&db,
+            "SELECT comando, coalesce(proposito,'-') FROM builds WHERE proyecto=?1 ORDER BY creado DESC",
+            &[&p], |r| Ok(format!("- {} | {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?))), "sin builds"));
         out.push(String::new()); out.push("## Cambios recientes".into());
         out.push(lines(query_lines(&db,
             "SELECT substr(resumen,1,180), coalesce(impacto,'') FROM cambios WHERE proyecto=?1 ORDER BY creado DESC, id DESC LIMIT 5",
@@ -823,6 +888,18 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
         &[&n, &l],
         |r| Ok(format!("{} {} | {} | auth: {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?)))?;
     out.push(format!("API: {}", lines(Ok(eps), "-")));
+    let dep = query_lines(db,
+        "SELECT plataforma, coalesce(dominio,'-'), coalesce(resultado,'-') FROM deploys WHERE proyecto=?1 ORDER BY creado DESC LIMIT 2",
+        &[&n], |r| Ok(format!("{} {} ({})", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+    out.push(format!("Deploy: {}", lines(Ok(dep), "-")));
+    let vars = query_lines(db,
+        "SELECT nombre, CASE WHEN valor IS NULL OR valor='' THEN '(secreto)' ELSE valor END FROM variables_entorno WHERE proyecto=?1 ORDER BY nombre LIMIT 4",
+        &[&n], |r| Ok(format!("{}={}", r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?;
+    out.push(format!("Variables: {}", lines(Ok(vars), "-")));
+    let bld = query_lines(db,
+        "SELECT comando FROM builds WHERE proyecto=?1 ORDER BY creado DESC LIMIT 2",
+        &[&n], |r| r.get::<_,String>(0))?;
+    out.push(format!("Build: {}", lines(Ok(bld), "-")));
 
     let decs = query_lines(db,
         "SELECT titulo, decision, coalesce(motivo,'-') FROM decisiones WHERE proyecto=?1 ORDER BY creado DESC LIMIT ?2",
@@ -935,6 +1012,74 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
         db.execute(&format!("DELETE FROM memoria_fts WHERE tipo=?1 AND ref_id=?2"), params![a.tipo, a.id]).map_err(|e| e.to_string())?;
         let n = db.execute(&format!("DELETE FROM {} WHERE id=?1", tabla), params![a.id]).map_err(|e| e.to_string())?;
         Ok(if n == 0 { "no existia esa entrada".into() } else { format!("{} #{} eliminado", a.tipo, a.id) })
+    }
+
+    #[tool(description = "Registra un deploy: plataforma, que se desplego, dominio, comando y resultado")]
+    fn deploy_registrar(&self, Parameters(a): Parameters<DeployArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO deploys(proyecto, plataforma, que, dominio, comando, resultado) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![a.proyecto, a.plataforma, a.que, a.dominio, a.comando, a.resultado]).map_err(|e| e.to_string())?;
+        let id = db.last_insert_rowid();
+        let contenido = format!("{} {} {} {}", a.plataforma, a.que, a.dominio.clone().unwrap_or_default(), a.resultado.clone().unwrap_or_default());
+        fts_sync(&db, "deploy", id, Some(&a.proyecto), &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("deploy #{} registrado en '{}'", id, a.proyecto))
+    }
+
+    #[tool(description = "Lista los deploys registrados de un proyecto")]
+    fn deploy_listar(&self, Parameters(a): Parameters<SoloProyectoArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let rows = query_lines(&db,
+            "SELECT plataforma, que, coalesce(dominio,'-'), coalesce(resultado,'-'), date(creado) FROM deploys WHERE proyecto=?1 ORDER BY creado DESC",
+            &[&a.proyecto], |r| Ok(format!("- [{}] {} | {} | {} | {}",
+                r.get::<_,String>(3)?, r.get::<_,String>(0)?, r.get::<_,String>(2)?, r.get::<_,String>(1)?, r.get::<_,String>(4)?)))?;
+        Ok(lines(Ok(rows), "sin deploys registrados"))
+    }
+
+    #[tool(description = "Registra una variable de entorno. NUNCA guardar valores de tokens/secrets: solo nombre y proposito")]
+    fn variable_registrar(&self, Parameters(a): Parameters<VariableArgs>) -> Result<String, String> {
+        let secreto = ["TOKEN","SECRET","PASSWORD","PASS","KEY","CREDENTIAL","APIKEY"].iter().any(|k| a.nombre.to_uppercase().contains(k));
+        let valor = if secreto { None } else { a.valor.filter(|v| !v.is_empty()) };
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT INTO variables_entorno(proyecto, nombre, valor, proposito) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(proyecto, nombre) DO UPDATE SET
+               valor=coalesce(excluded.valor, valor), proposito=coalesce(excluded.proposito, proposito)",
+            params![a.proyecto, a.nombre, valor, a.proposito]).map_err(|e| e.to_string())?;
+        let id: i64 = db.query_row("SELECT id FROM variables_entorno WHERE proyecto=?1 AND nombre=?2",
+            params![a.proyecto, a.nombre], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let contenido = format!("{} {} {}", a.nombre, valor.clone().unwrap_or_default(), a.proposito.clone().unwrap_or_default());
+        fts_sync(&db, "variable", id, Some(&a.proyecto), &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("variable '{}' {} en '{}'{}", a.nombre, if secreto { "registrada sin valor (secreta)" } else { "registrada" }, a.proyecto,
+            if secreto { "" } else { "" }))
+    }
+
+    #[tool(description = "Lista las variables de entorno (nombres, valores no secretos y proposito)")]
+    fn variable_listar(&self, Parameters(a): Parameters<SoloProyectoArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let rows = query_lines(&db,
+            "SELECT nombre, CASE WHEN valor IS NULL OR valor='' THEN '(secreto o sin valor)' ELSE valor END, coalesce(proposito,'-') FROM variables_entorno WHERE proyecto=?1 ORDER BY nombre",
+            &[&a.proyecto], |r| Ok(format!("- {}={} | {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+        Ok(lines(Ok(rows), "sin variables registradas"))
+    }
+
+    #[tool(description = "Registra el comando de build o arranque de un proyecto")]
+    fn build_registrar(&self, Parameters(a): Parameters<BuildArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO builds(proyecto, comando, proposito) VALUES(?1,?2,?3)",
+            params![a.proyecto, a.comando, a.proposito]).map_err(|e| e.to_string())?;
+        let id = db.last_insert_rowid();
+        let contenido = format!("{} {}", a.comando, a.proposito.clone().unwrap_or_default());
+        fts_sync(&db, "build", id, Some(&a.proyecto), &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("build #{} registrado en '{}'", id, a.proyecto))
+    }
+
+    #[tool(description = "Lista los comandos de build de un proyecto")]
+    fn build_listar(&self, Parameters(a): Parameters<SoloProyectoArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let rows = query_lines(&db,
+            "SELECT comando, coalesce(proposito,'-') FROM builds WHERE proyecto=?1 ORDER BY creado DESC",
+            &[&a.proyecto], |r| Ok(format!("- {} | {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?;
+        Ok(lines(Ok(rows), "sin builds registrados"))
     }
 
     #[tool(description = "Guarda o actualiza el resumen compacto (brief) de un proyecto; se muestra primero en memoria_brief")]
