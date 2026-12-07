@@ -93,7 +93,8 @@ Errores recurrentes:
 
 ## Cambios registrados para este proyecto
 
-sin coincidencias
+- cambio #1: Contexto completo multi-parte y vinculación padre/hijo activados en el VPS → una llamada trae todas las partes del sistema.
+- cambio #2: Historial de cambios append-only y hook automático al cerrar sesión → cada cambio queda en memoria sin gastar tokens.
 
 ## Tools del servidor (según el código actual)
 
@@ -103,7 +104,7 @@ sin coincidencias
 `error_eliminar`, `skill_registrar`, `skill_ranking`, `memoria_buscar`,
 `memoria_buscar_semantica`, `memoria_para_tarea`, `memoria_stats`.
 
-> Ojo: el VPS puede estar un commit detrás. Si una tool no existe, hacer redeploy con `9d73766`.
+> El VPS ya tiene las 19 tools (verificado por HTTP). Si OpenCode no muestra alguna, correr `/reload` para refrescar la lista de tools del MCP.
 
 ## Estado de git
 
@@ -114,9 +115,8 @@ fatal: not a git repository (or any of the parent directories): .git
 
 ## Lo que falta completar
 
-1. Redeploy con `9d73766` para activar `cambio_registrar` y el hook automático de cierre.
-2. Registrar `cerrajeria mendoza` como padre y sus partes: `frontend`, `backend`, `desktop`
+1. Registrar `cerrajeria mendoza` como padre y sus partes: `frontend`, `backend`, `desktop`
    (con repo, URL, API, decisiones, errores, lecciones, skills y cambios).
-3. Registrar el `scraper` como proyecto propio cuando se suba su repo y se le agregue el MCP
+2. Registrar el `scraper` como proyecto propio cuando se suba su repo y se le agregue el MCP
    en el otro OpenCode.
-4. Completar `url_dev` / `url_docs` de `mcp-memoria` si llegan a existir.
+3. Completar `url_dev` / `url_docs` de `mcp-memoria` si llegan a existir.
