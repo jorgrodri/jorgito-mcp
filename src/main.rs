@@ -119,6 +119,26 @@ pub struct SkillArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct GlobalArgs {
+    /// categoria: preferencia | estrategia | anti-patron | flujo | herramienta
+    pub categoria: String,
+    /// Titulo corto y buscable
+    pub titulo: String,
+    /// Contenido de la regla global
+    pub contenido: String,
+    /// Tags separados por coma
+    pub tags: Option<String>,
+    /// Confianza 1-5 (default 4)
+    pub confianza: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GlobalListArgs {
+    /// Filtrar por categoria (opcional)
+    pub categoria: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CambioArgs {
     /// Proyecto donde ocurrio el cambio
     pub proyecto: String,
@@ -320,6 +340,15 @@ impl Memoria {
               creado TEXT DEFAULT (datetime('now')),
               ultimo TEXT DEFAULT (datetime('now')),
               UNIQUE(sintoma, stack)
+            );
+            CREATE TABLE IF NOT EXISTS global_ctx(
+              id INTEGER PRIMARY KEY,
+              categoria TEXT NOT NULL,
+              titulo TEXT NOT NULL,
+              contenido TEXT NOT NULL,
+              tags TEXT, confianza INTEGER DEFAULT 4,
+              creado TEXT DEFAULT (datetime('now')),
+              UNIQUE(categoria, titulo)
             );
             CREATE TABLE IF NOT EXISTS cambios(
               id INTEGER PRIMARY KEY,
@@ -613,6 +642,36 @@ impl Memoria {
     }
 
 
+    #[tool(description = "Guarda una regla GLOBAL del usuario (preferencia, estrategia, anti-patron, flujo) que aplica a TODOS los proyectos")]
+    fn global_guardar(&self, Parameters(a): Parameters<GlobalArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let conf = a.confianza.unwrap_or(4).clamp(1, 5);
+        db.execute(
+            "INSERT INTO global_ctx(categoria, titulo, contenido, tags, confianza) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(categoria, titulo) DO UPDATE SET
+               contenido=excluded.contenido, tags=coalesce(excluded.tags, tags), confianza=excluded.confianza,
+               creado=datetime('now')",
+            params![a.categoria, a.titulo, a.contenido, a.tags, conf],
+        ).map_err(|e| e.to_string())?;
+        let id: i64 = db.query_row(
+            "SELECT id FROM global_ctx WHERE categoria=?1 AND titulo=?2",
+            params![a.categoria, a.titulo], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let contenido = format!("{} {} {} {}", a.categoria, a.titulo, a.contenido, a.tags.clone().unwrap_or_default());
+        fts_sync(&db, "global", id, None, &contenido).map_err(|e| e.to_string())?;
+        Ok(format!("global #{} guardado: [{}] {}", id, a.categoria, a.titulo))
+    }
+
+    #[tool(description = "Lista el contexto global del usuario (preferencias, estrategias, anti-patrones y flujos)")]
+    fn global_listar(&self, Parameters(a): Parameters<GlobalListArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let rows = query_lines(&db,
+            "SELECT categoria, titulo, contenido, coalesce(tags,'') FROM global_ctx
+             WHERE (?1 IS NULL OR categoria=?1) ORDER BY confianza DESC, creado DESC", &[&a.categoria],
+            |r| Ok(format!("[{}] {}: {} ({})", r.get::<_,String>(0)?, r.get::<_,String>(1)?,
+                r.get::<_,String>(2)?, r.get::<_,String>(3)?)));
+        Ok(lines(rows, "sin contexto global guardado"))
+    }
+
     #[tool(description = "Registra un cambio realizado en un proyecto (historial append-only, se consulta en el contexto)")]
     fn cambio_registrar(&self, Parameters(a): Parameters<CambioArgs>) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
@@ -787,6 +846,12 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             Some(padre.unwrap_or_else(|| p.clone()))
         } else { None };
 
+        out.push("## Contexto global del usuario".into());
+        out.push(lines(query_lines(&db,
+            "SELECT categoria, titulo, substr(contenido,1,180) FROM global_ctx ORDER BY confianza DESC, creado DESC LIMIT 8", &[],
+            |r| Ok(format!("[{}] {}: {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin contexto global"));
+        out.push(String::new());
+
         if let Some(r) = &raiz {
             let mut nombres = vec![r.clone()];
             let hijos = query_lines(&db,
@@ -822,7 +887,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             out.push(String::new()); out.push("## Coincidencias en otros proyectos".into());
             out.push(lines(query_lines(&db,
                 "SELECT tipo, coalesce(proyecto,''), snippet(memoria_fts, 3, '[', ']', '...', 16)
-                 FROM memoria_fts WHERE memoria_fts MATCH ?1 AND tipo IN ('leccion','decision','endpoint','cambio')
+                 FROM memoria_fts WHERE memoria_fts MATCH ?1 AND tipo IN ('leccion','decision','endpoint','cambio','global')
                  ORDER BY bm25(memoria_fts) LIMIT 5", &[q],
                 |r| Ok(format!("- [{}] {}: {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "ninguna"));
         }
@@ -839,7 +904,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
     fn memoria_stats(&self) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for (tabla, etiqueta) in [("proyectos","proyectos"),("decisiones","decisiones"),("lecciones","lecciones"),("errores","errores"),("cambios","cambios"),("skills_usadas","skills")] {
+        for (tabla, etiqueta) in [("global_ctx","global"),("proyectos","proyectos"),("decisiones","decisiones"),("lecciones","lecciones"),("errores","errores"),("cambios","cambios"),("global","global"),("skills_usadas","skills")] {
             let n: i64 = db.query_row(&format!("SELECT count(*) FROM {}", tabla), [], |r| r.get(0)).map_err(|e| e.to_string())?;
             out.push(format!("{}: {}", etiqueta, n));
         }
