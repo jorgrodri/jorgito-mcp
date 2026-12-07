@@ -42,7 +42,7 @@ curl -X POST https://TU-DOMINIO/mcp \
 `proyecto_registrar`, `proyecto_listar`, `proyecto_ficha`, `proyecto_importar`,
 `endpoint_registrar`, `endpoint_listar`, `decision_registrar`, `leccion_guardar`,
 `error_registrar`, `error_resolver`, `skill_registrar`, `skill_ranking`,
-`memoria_buscar`, `memoria_para_tarea`, `memoria_stats`.
+`memoria_buscar`, `memoria_buscar_semantica` (embeddings / fallback offline, máx. 5 líneas), `memoria_para_tarea`, `memoria_stats`, `error_eliminar` (limpieza).
 
 ## Variables de entorno
 
@@ -53,6 +53,9 @@ curl -X POST https://TU-DOMINIO/mcp \
 | `MEMORIA_DB` | `/data/memoria.db` en Docker; junto al exe en local | Dokploy Environment / config local | Ruta del SQLite; siempre absoluta |
 | `BIND_ADDR` | `0.0.0.0:3000` | Dokploy Environment | IP:puerto de escucha |
 | `RUST_LOG` | `info` | Dokploy Environment | Nivel de log a stderr |
+| `EMBEDDING_BASE_URL` | — | opcional | Endpoint OpenAI-compatible de embeddings; si falta, la búsqueda semántica usa sinónimos + similitud offline |
+| `EMBEDDING_API_KEY` | — | opcional | Token del endpoint de embeddings |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | opcional | Modelo de embeddings |
 
 Importante: Dokploy compila con **Dockerfile**, no lee `docker-compose.yml`; esas variables
 hay que cargarlas en la pestaña Environment de la app.
@@ -81,6 +84,13 @@ Todo el estado es `memoria.db` en el volumen `/data`.
 docker cp jorgito:/data/memoria.db ./memoria.db      # backup
 docker cp ./memoria.db jorgito:/data/memoria.db      # restore (con la app parada)
 ```
+
+## Hook automático (ahorro de tokens)
+
+Plugin `~/.config/opencode/plugins/jorgito-memory` registrado en `opencode.json`:
+- `tool.execute.after` guarda errores de herramientas en la memoria vía HTTP directo.
+- `session.idle` guarda un resumen corto de la última respuesta.
+No consume tokens del agente: el plugin llama al MCP por `fetch`.
 
 ## Mejoras sugeridas (priorizadas)
 

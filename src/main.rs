@@ -115,6 +115,14 @@ pub struct SkillArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct BorrarErrorArgs {
+    /// Sintoma exacto del error a borrar
+    pub sintoma: String,
+    /// Stack del error (opcional)
+    pub stack: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RankingArgs {
     /// Filtrar por proyecto (opcional)
     pub proyecto: Option<String>,
@@ -551,6 +559,24 @@ impl Memoria {
         ).map_err(|e| e.to_string())?;
         if n == 0 { return Err("no existe ese error registrado".into()); }
         Ok(format!("error marcado como resuelto ({} fila/s)", n))
+    }
+
+
+    #[tool(description = "Borra un error registrado por sintoma y stack (util para limpiar pruebas)")]
+    fn error_eliminar(&self, Parameters(a): Parameters<BorrarErrorArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let stack = a.stack.clone().unwrap_or_else(|| "general".to_string());
+        let id: Option<i64> = db.query_row(
+            "SELECT id FROM errores WHERE sintoma=?1 AND stack=?2",
+            params![a.sintoma, stack], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        match id {
+            Some(id) => {
+                db.execute("DELETE FROM memoria_fts WHERE tipo='error' AND ref_id=?1", params![id]).map_err(|e| e.to_string())?;
+                db.execute("DELETE FROM errores WHERE id=?1", params![id]).map_err(|e| e.to_string())?;
+                Ok(format!("error #{} eliminado", id))
+            }
+            None => Ok("no existia ese error".into()),
+        }
     }
 
     #[tool(description = "Registra que skill se uso en un proyecto y si sirvio (util | parcial | inutil)")]

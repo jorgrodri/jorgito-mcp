@@ -21,6 +21,6 @@ ENV MEMORIA_DB=/data/memoria.db
 ENV BIND_ADDR=0.0.0.0:3000
 ENV RUST_LOG=info
 EXPOSE 3000
-VOLUME ["/data"]
+# Sin VOLUME: Dokploy debe montar un volumen persistente en /data desde la UI
 ENTRYPOINT ["/usr/local/bin/jorgito"]
 CMD ["--http"]
