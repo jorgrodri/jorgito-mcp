@@ -43,6 +43,10 @@ pub struct ProyectoArgs {
     pub url_dev: Option<String>,
     /// URL de documentacion o panel
     pub url_docs: Option<String>,
+    /// Proyecto padre si es parte de un sistema (ej: cerrajeria mendoza)
+    pub proyecto_padre: Option<String>,
+    /// Tipo: frontend | backend | desktop | scraper | servicio
+    pub tipo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -112,6 +116,16 @@ pub struct SkillArgs {
     pub proyecto: Option<String>,
     /// Para que se uso y como salio
     pub nota: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VincularArgs {
+    /// Proyecto hijo
+    pub hijo: String,
+    /// Proyecto padre (sistema)
+    pub padre: String,
+    /// Tipo del hijo: frontend | backend | desktop | scraper
+    pub tipo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -318,7 +332,7 @@ impl Memoria {
                          tokenize='unicode61 remove_diacritics 2');
             "#,
         )?;
-        for (col, ty) in [("url_prod", "TEXT"), ("url_dev", "TEXT"), ("url_docs", "TEXT")] {
+        for (col, ty) in [("url_prod", "TEXT"), ("url_dev", "TEXT"), ("url_docs", "TEXT"), ("proyecto_padre", "TEXT"), ("tipo", "TEXT")] {
             let n: i64 = conn.query_row(
                 "SELECT count(*) FROM pragma_table_info('proyectos') WHERE name=?1",
                 params![col], |r| r.get(0)).unwrap_or(0);
@@ -400,8 +414,8 @@ impl Memoria {
     fn proyecto_registrar(&self, Parameters(a): Parameters<ProyectoArgs>) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         db.execute(
-            "INSERT INTO proyectos(nombre, ruta, stack, resumen, repo, url_prod, url_dev, url_docs)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            "INSERT INTO proyectos(nombre, ruta, stack, resumen, repo, url_prod, url_dev, url_docs, proyecto_padre, tipo)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(nombre) DO UPDATE SET
                ruta=coalesce(excluded.ruta, ruta),
                stack=coalesce(excluded.stack, stack),
@@ -410,8 +424,10 @@ impl Memoria {
                url_prod=coalesce(excluded.url_prod, url_prod),
                url_dev=coalesce(excluded.url_dev, url_dev),
                url_docs=coalesce(excluded.url_docs, url_docs),
+               proyecto_padre=coalesce(excluded.proyecto_padre, proyecto_padre),
+               tipo=coalesce(excluded.tipo, tipo),
                actualizado=datetime('now')",
-            params![a.nombre, a.ruta, a.stack, a.resumen, a.repo, a.url_prod, a.url_dev, a.url_docs],
+            params![a.nombre, a.ruta, a.stack, a.resumen, a.repo, a.url_prod, a.url_dev, a.url_docs, a.proyecto_padre, a.tipo],
         ).map_err(|e| e.to_string())?;
         let id: i64 = db.query_row("SELECT id FROM proyectos WHERE nombre=?1", params![a.nombre], |r| r.get(0)).map_err(|e| e.to_string())?;
         let contenido = format!("{} {} {}", a.nombre, a.stack.unwrap_or_default(), a.resumen.clone().unwrap_or_default());
@@ -423,7 +439,8 @@ impl Memoria {
     fn proyecto_listar(&self) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let rows = query_lines(&db,
-            "SELECT p.nombre, coalesce(p.stack,'-'), coalesce(p.resumen,'-'),
+            "SELECT case when p.proyecto_padre IS NULL then p.nombre else p.proyecto_padre || '/' || coalesce(p.tipo, p.nombre) end,
+                    coalesce(p.stack,'-'), coalesce(p.resumen,'-'),
                     (SELECT count(*) FROM lecciones l WHERE l.proyecto=p.nombre),
                     (SELECT count(*) FROM errores e WHERE e.proyecto=p.nombre),
                     (SELECT count(*) FROM skills_usadas s WHERE s.proyecto=p.nombre),
@@ -439,9 +456,9 @@ impl Memoria {
     fn proyecto_ficha(&self, Parameters(a): Parameters<FichaArgs>) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let p = a.nombre.clone();
-        let (ruta, stack, resumen, repo, url_prod, url_dev, url_docs, estado, creado): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String) =
-            db.query_row("SELECT ruta, stack, resumen, repo, url_prod, url_dev, url_docs, estado, creado FROM proyectos WHERE nombre=?1", params![p], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+        let (ruta, stack, resumen, repo, url_prod, url_dev, url_docs, padre, tipo, estado, creado): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String) =
+            db.query_row("SELECT ruta, stack, resumen, repo, url_prod, url_dev, url_docs, proyecto_padre, tipo, estado, creado FROM proyectos WHERE nombre=?1", params![p], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
             }).map_err(|_| format!("proyecto '{}' no existe", a.nombre))?;
 
         let mut out = vec![
@@ -453,8 +470,19 @@ impl Memoria {
                 url_prod.unwrap_or_else(|| "-".into()),
                 url_dev.unwrap_or_else(|| "-".into()),
                 url_docs.unwrap_or_else(|| "-".into())),
-            String::new(), "## Endpoints / API".into(),
+            format!(" padre: {} | tipo: {}", padre.clone().unwrap_or_else(|| "-".into()), tipo.unwrap_or_else(|| "-".into())),
+            String::new(), "## Proyectos relacionados".into(),
         ];
+        out.push(lines(query_lines(&db,
+            "SELECT coalesce(tipo,'-'), nombre, coalesce(stack,'-'), coalesce(url_prod,'-') FROM proyectos WHERE proyecto_padre=?1 ORDER BY tipo, nombre",
+            &[&p], |r| Ok(format!("- [{}] {}: {} | {}",
+                r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?))), "sin subproyectos"));
+        if let Some(padre) = &padre {
+            out.push(lines(query_lines(&db,
+                "SELECT nombre, coalesce(stack,'-'), coalesce(url_prod,'-') FROM proyectos WHERE nombre=?1", &[padre],
+                |r| Ok(format!("- padre {}: {} | {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), ""));
+        }
+        out.push(String::new()); out.push("## Endpoints / API".into());
         out.push(lines(query_lines(&db,
             "SELECT metodo, ruta, nombre, coalesce(descripcion,''), coalesce(auth,'-') FROM endpoints WHERE proyecto=?1 ORDER BY ruta",
             &[&p], |r| Ok(format!("- {} {} = {} | {} | auth: {}",
@@ -562,6 +590,16 @@ impl Memoria {
     }
 
 
+    #[tool(description = "Vincula un proyecto como parte de otro sistema (padre/hijo) para que el contexto traiga lo de ambos")]
+    fn proyecto_vincular(&self, Parameters(a): Parameters<VincularArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let n: i64 = db.query_row("SELECT count(*) FROM proyectos WHERE nombre=?1", params![a.hijo], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if n == 0 { return Err(format!("no existe el proyecto '{}'", a.hijo)); }
+        db.execute("UPDATE proyectos SET proyecto_padre=?2, tipo=coalesce(?3, tipo), actualizado=datetime('now') WHERE nombre=?1",
+            params![a.hijo, a.padre, a.tipo]).map_err(|e| e.to_string())?;
+        Ok(format!("'{}' vinculado a '{}' ({})", a.hijo, a.padre, a.tipo.unwrap_or_else(|| "sin tipo".into())))
+    }
+
     #[tool(description = "Borra un error registrado por sintoma y stack (util para limpiar pruebas)")]
     fn error_eliminar(&self, Parameters(a): Parameters<BorrarErrorArgs>) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
@@ -634,58 +672,112 @@ impl Memoria {
         Ok(lines(rows, "sin coincidencias"))
     }
 
-    #[tool(description = "Llena el contexto de un proyecto: datos, errores abiertos, decisiones, lecciones, endpoints y mejores skills. Si hay consulta, busca ademas en TODOS los proyectos")]
+fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>, String> {
+    let head: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
+        db.query_row(
+            "SELECT stack, resumen, repo, url_prod, url_dev, tipo, proyecto_padre FROM proyectos WHERE nombre=?1",
+            params![nombre],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        ).optional().map_err(|e| e.to_string())?;
+    let (stack, resumen, repo, url_prod, url_dev, tipo, padre) = match head {
+        Some(v) => v,
+        None => return Ok(vec![format!("### {} (no registrado)", nombre)]),
+    };
+    let s = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+    let n = nombre.to_string();
+    let l = cap.to_string();
+
+    let mut out = vec![
+        format!("### {} [{}]{}", nombre, s(tipo), padre.map(|p| format!(" (parte de {})", p)).unwrap_or_default()),
+        format!("stack: {} | {}", s(stack), s(resumen)),
+        format!("repo: {} | prod: {} | dev: {}", s(repo), s(url_prod), s(url_dev)),
+    ];
+    let eps = query_lines(db,
+        "SELECT metodo, ruta, coalesce(descripcion,''), coalesce(auth,'-') FROM endpoints WHERE proyecto=?1 ORDER BY ruta LIMIT ?2",
+        &[&n, &l],
+        |r| Ok(format!("{} {} | {} | auth: {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?)))?;
+    out.push(format!("API: {}", lines(Ok(eps), "-")));
+
+    let decs = query_lines(db,
+        "SELECT titulo, decision, coalesce(motivo,'-') FROM decisiones WHERE proyecto=?1 ORDER BY creado DESC LIMIT ?2",
+        &[&n, &l],
+        |r| Ok(format!("{}: {} (por que: {})", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+    out.push(format!("Decisiones: {}", lines(Ok(decs), "-")));
+
+    let lecs = query_lines(db,
+        "SELECT titulo, leccion, coalesce(tags,'') FROM lecciones WHERE proyecto=?1 ORDER BY confianza DESC, creado DESC LIMIT ?2",
+        &[&n, &l],
+        |r| Ok(format!("{}: {} [{}]", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+    out.push(format!("Lecciones: {}", lines(Ok(lecs), "-")));
+
+    let errs = query_lines(db,
+        "SELECT sintoma, coalesce(solucion,'sin fix'), ocurrencias, resuelto FROM errores WHERE proyecto=?1 ORDER BY resuelto, ocurrencias DESC LIMIT ?2",
+        &[&n, &l],
+        |r| Ok(format!("[{}] {} (x{}) => {}", if r.get::<_,i64>(3)? == 1 { "resuelto" } else { "abierto" },
+            r.get::<_,String>(0)?, r.get::<_,i64>(2)?, r.get::<_,String>(1)?)))?;
+    out.push(format!("Errores: {}", lines(Ok(errs), "-")));
+
+    let sk = query_lines(db,
+        "SELECT skill, coalesce(resultado,'-'), coalesce(nota,'') FROM skills_usadas WHERE proyecto=?1 ORDER BY creado DESC LIMIT ?2",
+        &[&n, &l],
+        |r| Ok(format!("{} [{}] {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))?;
+    out.push(format!("Skills: {}", lines(Ok(sk), "-")));
+    Ok(out)
+}
+
+    #[tool(description = "Llena el contexto COMPLETO de un sistema en una sola llamada: cada parte (frontend/backend/desktop/scraper) con su repo, URLs, API, decisiones, lecciones, errores y skills. Si hay consulta, agrega coincidencias de todos los proyectos")]
     fn memoria_para_tarea(&self, Parameters(a): Parameters<TareaArgs>) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         let q = a.consulta.as_deref().map(fts_query).filter(|s| !s.is_empty());
 
-        if let Some(p) = &a.proyecto {
-            let head: Option<(Option<String>, Option<String>, Option<String>)> = db.query_row(
-                "SELECT stack, resumen, ruta FROM proyectos WHERE nombre=?1", params![p],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
-            if let Some((stack, resumen, ruta)) = head {
-                out.push(format!("# contexto: {} [{}] {}", p, stack.unwrap_or_else(|| "-".into()), resumen.unwrap_or_else(|| "".into())));
-                if let Some(r) = ruta { out.push(format!("ruta: {}", r)); }
+        let raiz: Option<String> = if let Some(p) = &a.proyecto {
+            let padre: Option<String> = db.query_row(
+                "SELECT proyecto_padre FROM proyectos WHERE nombre=?1", params![p], |r| r.get(0)
+            ).optional().map_err(|e| e.to_string())?.unwrap_or(None);
+            Some(padre.unwrap_or_else(|| p.clone()))
+        } else { None };
+
+        if let Some(r) = &raiz {
+            let mut nombres = vec![r.clone()];
+            let hijos = query_lines(&db,
+                "SELECT nombre FROM proyectos WHERE proyecto_padre=?1 ORDER BY coalesce(tipo,''), nombre",
+                &[r], |row| row.get::<_, String>(0))?;
+            for h in hijos { if !nombres.contains(&h) { nombres.push(h); } }
+            if nombres.len() > 1 {
+                out.push(format!("## Sistema '{}' — {} partes (contexto completo)", r, nombres.len()));
             } else {
-                out.push(format!("# proyecto '{}' no registrado todavia", p));
+                out.push(format!("## Proyecto '{}' (contexto completo)", r));
             }
+            for n in nombres.iter().take(8) {
+                out.extend(Self::ficha_corta(&db, n, 5)?);
+                out.push(String::new());
+            }
+        } else {
+            out.push("## Memoria general".to_string());
         }
-        out.push(String::new()); out.push("## Errores abiertos a evitar".into());
+
+        let raiz_p = raiz.clone().unwrap_or_default();
+        let stack_p = a.stack.clone().unwrap_or_default();
+        out.push("## Errores abiertos del sistema".into());
         out.push(lines(query_lines(&db,
-            "SELECT sintoma, coalesce(solucion,'sin fix'), ocurrencias FROM errores
-             WHERE resuelto=0 AND (?1 IS NULL OR proyecto=?1) AND (?2 IS NULL OR stack=?2)
-             ORDER BY ocurrencias DESC LIMIT 5", &[&a.proyecto, &a.stack],
-            |r| Ok(format!("- x{} {} => {}", r.get::<_,i64>(2)?, r.get::<_,String>(0)?, r.get::<_,String>(1)?))), "ninguno"));
+            "SELECT sintoma, coalesce(solucion,'sin fix'), ocurrencias, coalesce(proyecto,'-') FROM errores
+             WHERE resuelto=0
+               AND (?1 = '' OR proyecto=?1 OR proyecto IN (SELECT nombre FROM proyectos WHERE proyecto_padre=?1))
+               AND (?2 = '' OR stack=?2)
+             ORDER BY ocurrencias DESC LIMIT 5", &[&raiz_p, &stack_p],
+            |r| Ok(format!("- x{} [{}] {} => {}", r.get::<_,i64>(2)?, r.get::<_,String>(3)?,
+                r.get::<_,String>(0)?, r.get::<_,String>(1)?))), "ninguno"));
 
         if let Some(q) = &q {
-            out.push(String::new()); out.push("## Lecciones y decisiones relevantes (todos los proyectos)".into());
+            out.push(String::new()); out.push("## Coincidencias en otros proyectos".into());
             out.push(lines(query_lines(&db,
-                "SELECT tipo, coalesce(proyecto,''), snippet(memoria_fts, 3, '[', ']', '...', 20)
-                 FROM memoria_fts WHERE memoria_fts MATCH ?1 AND tipo IN ('leccion','decision')
+                "SELECT tipo, coalesce(proyecto,''), snippet(memoria_fts, 3, '[', ']', '...', 16)
+                 FROM memoria_fts WHERE memoria_fts MATCH ?1 AND tipo IN ('leccion','decision','endpoint')
                  ORDER BY bm25(memoria_fts) LIMIT 5", &[q],
                 |r| Ok(format!("- [{}] {}: {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "ninguna"));
-        } else if let Some(p) = &a.proyecto {
-            out.push(String::new()); out.push("## Decisiones del proyecto".into());
-            out.push(lines(query_lines(&db,
-                "SELECT titulo, decision, coalesce(motivo,'-') FROM decisiones WHERE proyecto=?1 ORDER BY creado DESC LIMIT 5",
-                &[p], |r| Ok(format!("- {}: {} (por que: {})",
-                    r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin decisiones"));
-            out.push(String::new()); out.push("## Lecciones del proyecto y generales".into());
-            out.push(lines(query_lines(&db,
-                "SELECT titulo, leccion, coalesce(tags,'') FROM lecciones WHERE proyecto=?1 OR proyecto IS NULL
-                 ORDER BY confianza DESC, creado DESC LIMIT 5", &[p],
-                |r| Ok(format!("- {}: {} [{}]", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin lecciones"));
         }
-        if let Some(q) = &q {
-            out.push(String::new()); out.push("## Endpoints relevantes (todos los proyectos)".into());
-            out.push(lines(query_lines(&db,
-                "SELECT e.proyecto, e.metodo, e.ruta, coalesce(e.descripcion,'')
-                 FROM memoria_fts JOIN endpoints e ON e.id=memoria_fts.ref_id
-                 WHERE memoria_fts.tipo='endpoint' AND memoria_fts MATCH ?1
-                 ORDER BY bm25(memoria_fts) LIMIT 5", &[q],
-                |r| Ok(format!("- {} {} {} {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?))), "ninguno"));
-        }
+
         out.push(String::new()); out.push("## Mejores skills".into());
         out.push(lines(query_lines(&db,
             "SELECT skill, round(100.0*(sum(case when resultado='util' then 1 else 0 end) + 0.5*sum(case when resultado='parcial' then 1 else 0 end))/count(*),0) ef, count(*) n
@@ -912,9 +1004,7 @@ async fn auth_middleware(
 async fn serve_http(path: String) -> anyhow::Result<()> {
     let token = std::env::var("MCP_TOKEN")
         .map_err(|_| anyhow::anyhow!("MCP_TOKEN es obligatorio en modo --http"))?;
-    if token.is_empty() {
-        return Err(anyhow::anyhow!("MCP_TOKEN no puede estar vacio"));
-    }
+    if token.is_empty() { return Err(anyhow::anyhow!("MCP_TOKEN no puede estar vacio")); }
     let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".into());
     let addr: std::net::SocketAddr = addr.parse()?;
 

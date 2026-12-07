@@ -39,10 +39,10 @@ curl -X POST https://TU-DOMINIO/mcp \
 
 ### Tools (15)
 
-`proyecto_registrar`, `proyecto_listar`, `proyecto_ficha`, `proyecto_importar`,
+`proyecto_registrar` (con `proyecto_padre` y `tipo`), `proyecto_listar`, `proyecto_ficha`, `proyecto_importar`, `proyecto_vincular`,
 `endpoint_registrar`, `endpoint_listar`, `decision_registrar`, `leccion_guardar`,
 `error_registrar`, `error_resolver`, `skill_registrar`, `skill_ranking`,
-`memoria_buscar`, `memoria_buscar_semantica` (embeddings / fallback offline, máx. 5 líneas), `memoria_para_tarea`, `memoria_stats`, `error_eliminar` (limpieza).
+`memoria_para_tarea` (contexto COMPLETO del sistema: cada parte con repo/API/errores/decisiones/lecciones/skills), `memoria_buscar`, `memoria_buscar_semantica` (embeddings / fallback offline, máx. 5 líneas), `memoria_para_tarea`, `memoria_stats`, `error_eliminar` (limpieza).
 
 ## Variables de entorno
 
