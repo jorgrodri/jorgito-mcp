@@ -119,6 +119,14 @@ pub struct SkillArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct BriefArgs {
+    /// Proyecto (si tiene partes, trae el brief de cada una)
+    pub proyecto: String,
+    /// Texto compacto del resumen (solo en contexto_actualizar)
+    pub texto: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct EliminarArgs {
     /// tipo: decision | leccion | error | cambio | skill | endpoint | global
     pub tipo: String,
@@ -388,7 +396,7 @@ impl Memoria {
                          tokenize='unicode61 remove_diacritics 2');
             "#,
         )?;
-        for (col, ty) in [("url_prod", "TEXT"), ("url_dev", "TEXT"), ("url_docs", "TEXT"), ("proyecto_padre", "TEXT"), ("tipo", "TEXT")] {
+        for (col, ty) in [("url_prod", "TEXT"), ("url_dev", "TEXT"), ("url_docs", "TEXT"), ("proyecto_padre", "TEXT"), ("tipo", "TEXT"), ("brief", "TEXT")] {
             let n: i64 = conn.query_row(
                 "SELECT count(*) FROM pragma_table_info('proyectos') WHERE name=?1",
                 params![col], |r| r.get(0)).unwrap_or(0);
@@ -927,6 +935,64 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
         db.execute(&format!("DELETE FROM memoria_fts WHERE tipo=?1 AND ref_id=?2"), params![a.tipo, a.id]).map_err(|e| e.to_string())?;
         let n = db.execute(&format!("DELETE FROM {} WHERE id=?1", tabla), params![a.id]).map_err(|e| e.to_string())?;
         Ok(if n == 0 { "no existia esa entrada".into() } else { format!("{} #{} eliminado", a.tipo, a.id) })
+    }
+
+    #[tool(description = "Guarda o actualiza el resumen compacto (brief) de un proyecto; se muestra primero en memoria_brief")]
+    fn contexto_actualizar(&self, Parameters(a): Parameters<BriefArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let texto = a.texto.clone().unwrap_or_default();
+        if texto.is_empty() { return Err("texto vacio".into()); }
+        db.execute("UPDATE proyectos SET brief=?2, actualizado=datetime('now') WHERE nombre=?1",
+            params![a.proyecto, texto]).map_err(|e| e.to_string())?;
+        Ok(format!("brief actualizado de '{}'", a.proyecto))
+    }
+
+    #[tool(description = "Resumen compacto (brief) de un proyecto o de todo un sistema: lo esencial en pocas lineas")]
+    fn memoria_brief(&self, Parameters(a): Parameters<BriefArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut nombres = vec![a.proyecto.clone()];
+        let hijos = query_lines(&db,
+            "SELECT nombre FROM proyectos WHERE proyecto_padre=?1 ORDER BY coalesce(tipo,''), nombre",
+            &[&a.proyecto], |r| r.get::<_, String>(0))?;
+        for h in hijos { if !nombres.contains(&h) { nombres.push(h); } }
+        let mut out = Vec::new();
+        for nombre in nombres.iter().take(8) {
+            let head: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = db.query_row(
+                "SELECT stack, resumen, repo, url_prod, url_dev, brief FROM proyectos WHERE nombre=?1",
+                params![nombre],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional().map_err(|e| e.to_string())?;
+            let (stack, resumen, repo, prod, dev, brief) = match head {
+                Some(v) => v,
+                None => { out.push(format!("### {} (no registrado)", nombre)); continue; }
+            };
+            let sv = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+            out.push(format!("### {} [{}]", nombre, sv(stack)));
+            if let Some(b) = brief.filter(|b| !b.trim().is_empty()) {
+                out.push(format!("RESUMEN: {}", b));
+            }
+            out.push(format!("{}", sv(resumen)));
+            out.push(format!("repo: {} | prod: {} | dev: {}", sv(repo), sv(prod), sv(dev)));
+            let ep = query_lines(&db, "SELECT metodo, ruta FROM endpoints WHERE proyecto=?1 ORDER BY ruta LIMIT 6",
+                &[nombre], |r| Ok(format!("{} {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?;
+            out.push(format!("API: {}", lines(Ok(ep), "-")));
+            let dec = query_lines(&db, "SELECT titulo FROM decisiones WHERE proyecto=?1 ORDER BY creado DESC LIMIT 3",
+                &[nombre], |r| r.get::<_,String>(0))?;
+            out.push(format!("Decisiones: {}", lines(Ok(dec), "-")));
+            let err = query_lines(&db, "SELECT sintoma FROM errores WHERE proyecto=?1 AND resuelto=0 ORDER BY ocurrencias DESC LIMIT 3",
+                &[nombre], |r| r.get::<_,String>(0))?;
+            out.push(format!("Errores abiertos: {}", lines(Ok(err), "ninguno")));
+            let lec = query_lines(&db, "SELECT titulo FROM lecciones WHERE proyecto=?1 ORDER BY confianza DESC, creado DESC LIMIT 3",
+                &[nombre], |r| r.get::<_,String>(0))?;
+            out.push(format!("Lecciones: {}", lines(Ok(lec), "-")));
+            let sk = query_lines(&db, "SELECT skill FROM skills_usadas WHERE proyecto=?1 GROUP BY skill ORDER BY count(*) DESC LIMIT 2",
+                &[nombre], |r| r.get::<_,String>(0))?;
+            out.push(format!("Skills: {}", lines(Ok(sk), "-")));
+            let cam = query_lines(&db, "SELECT substr(resumen,1,90) FROM cambios WHERE proyecto=?1 ORDER BY creado DESC, id DESC LIMIT 2",
+                &[nombre], |r| r.get::<_,String>(0))?;
+            out.push(format!("Cambios: {}", lines(Ok(cam), "-")));
+            out.push(String::new());
+        }
+        Ok(out.join("\n").trim().to_string())
     }
 
     #[tool(description = "Elimina duplicados exactos (misma clave natural) dejando la entrada mas antigua; idempotente")]
