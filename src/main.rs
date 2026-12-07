@@ -904,7 +904,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
     fn memoria_stats(&self) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for (tabla, etiqueta) in [("global_ctx","global"),("proyectos","proyectos"),("decisiones","decisiones"),("lecciones","lecciones"),("errores","errores"),("cambios","cambios"),("global","global"),("skills_usadas","skills")] {
+        for (tabla, etiqueta) in [("global_ctx","global"),("proyectos","proyectos"),("decisiones","decisiones"),("lecciones","lecciones"),("errores","errores"),("cambios","cambios"),("skills_usadas","skills")] {
             let n: i64 = db.query_row(&format!("SELECT count(*) FROM {}", tabla), [], |r| r.get(0)).map_err(|e| e.to_string())?;
             out.push(format!("{}: {}", etiqueta, n));
         }
