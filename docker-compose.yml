@@ -4,8 +4,8 @@ services:
     image: jorgito-mcp:latest
     container_name: jorgito
     restart: unless-stopped
-    ports:
-      - "3000:3000"
+    expose:
+      - "3000"
     environment:
       MEMORIA_DB: /data/memoria.db
       BIND_ADDR: 0.0.0.0:3000
