@@ -3,6 +3,21 @@
 > Generado desde el MCP remoto (`jorgito`). Muestra qué sabe el agente de este proyecto
 > y cómo está organizada esa memoria. Si falta algo, se agrega con las tools y se refleja acá.
 
+## Contexto global del usuario (aplica a TODOS los proyectos)
+
+Guardado en `global_ctx` con tools `global_guardar` / `global_listar`. Se incluye automáticamente al inicio de cada `memoria_para_tarea`.
+
+- **preferencia / Idioma y trato:** español rioplatense informal, usar "vos", respuestas claras y accionables.
+- **preferencia / No repetir explicaciones:** consultar jorgito antes de preguntar.
+- **flujo / Automatización por defecto:** configurar MCP y hooks una vez; consultar y guardar sin que el usuario lo pida.
+- **flujo / Auto-deploy por push:** no pedir redeploy manual; verificar después del push.
+- **estrategia / Sistemas multi-parte:** padre + hijos; servicios externos son proyectos propios.
+- **estrategia / Conocimiento curado vs historial:** dedupe para decisiones/lecciones/errores; cambios append-only.
+- **anti-patron / VOLUME en Dockerfile:** crea volúmenes anónimos en Dokploy; usar Volume Mount con nombre.
+- **anti-patron / Bearer para git push:** git necesita Basic usuario:token.
+- **herramienta / Stack del MCP:** Rust + rmcp + SQLite/FTS5 + axum, servidor global `jorgito`.
+- **preferencia / Secretos fuera de la memoria:** tokens en Environment/header, nunca en jorgito.
+
 ## Identidad
 
 | Campo | Valor |
