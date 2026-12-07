@@ -119,6 +119,14 @@ pub struct SkillArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct EliminarArgs {
+    /// tipo: decision | leccion | error | cambio | skill | endpoint | global
+    pub tipo: String,
+    /// Id de la entrada
+    pub id: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct GlobalArgs {
     /// categoria: preferencia | estrategia | anti-patron | flujo | herramienta
     pub categoria: String,
@@ -679,7 +687,7 @@ impl Memoria {
             "SELECT id FROM cambios WHERE proyecto=?1 AND resumen=?2 AND date(creado)=date('now')",
             params![a.proyecto, a.resumen], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
         let id = if let Some(id) = previo {
-            db.execute("UPDATE cambios SET creado=datetime('now'), archivos=coalesce(?3,archivos), impacto=coalesce(?4,impacto) WHERE id=?1",
+            db.execute("UPDATE cambios SET creado=datetime('now'), archivos=coalesce(?2,archivos), impacto=coalesce(?3,impacto) WHERE id=?1",
                 params![id, a.archivos, a.impacto]).map_err(|e| e.to_string())?;
             id
         } else {
@@ -689,7 +697,7 @@ impl Memoria {
         };
         let contenido = format!("{} {} {}", a.resumen, a.archivos.clone().unwrap_or_default(), a.impacto.clone().unwrap_or_default());
         fts_sync(&db, "cambio", id, Some(&a.proyecto), &contenido).map_err(|e| e.to_string())?;
-        Ok(format!("cambio #{} registrado en '{}'", id, a.proyecto))
+        Ok(format!("cambio #{} {} en '{}'", id, if previo.is_some() { "ya estaba" } else { "registrado" }, a.proyecto))
     }
 
     #[tool(description = "Vincula un proyecto como parte de otro sistema (padre/hijo) para que el contexto traiga lo de ambos")]
@@ -906,6 +914,19 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
              FROM skills_usadas GROUP BY skill ORDER BY ef DESC, n DESC LIMIT 3", &[],
             |r| Ok(format!("- {} ({}% en {} usos)", r.get::<_,String>(0)?, r.get::<_,f64>(1)?, r.get::<_,i64>(2)?))), "sin datos"));
         Ok(out.join("\n"))
+    }
+
+    #[tool(description = "Borra una entrada por tipo e id (limpieza de pruebas o duplicados)")]
+    fn memoria_eliminar(&self, Parameters(a): Parameters<EliminarArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let tabla = match a.tipo.as_str() {
+            "decision" => "decisiones", "leccion" => "lecciones", "error" => "errores",
+            "cambio" => "cambios", "skill" => "skills_usadas", "endpoint" => "endpoints",
+            "global" => "global_ctx", other => return Err(format!("tipo no valido: {}", other)),
+        };
+        db.execute(&format!("DELETE FROM memoria_fts WHERE tipo=?1 AND ref_id=?2"), params![a.tipo, a.id]).map_err(|e| e.to_string())?;
+        let n = db.execute(&format!("DELETE FROM {} WHERE id=?1", tabla), params![a.id]).map_err(|e| e.to_string())?;
+        Ok(if n == 0 { "no existia esa entrada".into() } else { format!("{} #{} eliminado", a.tipo, a.id) })
     }
 
     #[tool(description = "Elimina duplicados exactos (misma clave natural) dejando la entrada mas antigua; idempotente")]
