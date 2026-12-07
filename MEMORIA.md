@@ -109,8 +109,10 @@ Errores recurrentes:
 ## Estado de git
 
 ```
-fatal: not a git repository (or any of the parent directories): .git
-fatal: not a git repository (or any of the parent directories): .git
+24bceff docs: memoria con cambios reales y VPS verificado
+d5efeaa docs: estado real de la memoria de mcp-memoria en jorgito
+9d73766 feat: historial de cambios por proyecto y registro automatico en el hook
+50a05cd feat: sistemas multi-parte, contexto completo y vinculacion padre/hijo
 ```
 
 ## Lo que falta completar
