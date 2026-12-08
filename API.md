@@ -37,6 +37,14 @@ curl -X POST https://TU-DOMINIO/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cliente","version":"1"}}}'
 ```
 
+### Resources
+
+| URI | Qué devuelve |
+|---|---|
+| `jorgito://proyecto/<nombre>` | La ficha completa del proyecto en markdown. Si es un sistema padre, incluye también la ficha de cada parte. Los nombres con espacios van codificados (`%20`). |
+
+Se listan con `resources/list` y se leen con `resources/read`. Sirven para que el cliente tenga el contexto sin gastar una tool call.
+
 ### Tools (15)
 
 `global_guardar` / `global_listar` (contexto global del usuario), `proyecto_registrar` (con `proyecto_padre` y `tipo`), `proyecto_listar`, `proyecto_ficha`, `proyecto_importar`, `proyecto_vincular`,

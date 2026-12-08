@@ -10,15 +10,20 @@ use axum::{
     routing::get,
 };
 use rmcp::{
-    ServerHandler, ServiceExt,
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{
+        Implementation, ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerConfig,
+    },
+    schemars::JsonSchema,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
     transport::{
-        StreamableHttpServerConfig,
+        StreamableHttpServerConfig, stdio,
         streamable_http_server::{StreamableHttpService, session::local::LocalSessionManager},
     },
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    schemars::JsonSchema,
-    tool, tool_handler, tool_router,
-    transport::stdio,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -301,6 +306,20 @@ pub struct Memoria {
     tool_router: ToolRouter<Self>,
 }
 
+fn uri_encode(s: &str) -> String {
+    s.chars().map(|c| match c {
+        ' ' => "%20".to_string(),
+        '%' => "%25".to_string(),
+        '#' => "%23".to_string(),
+        '/' => "%2F".to_string(),
+        c => c.to_string(),
+    }).collect()
+}
+
+fn uri_decode(s: &str) -> String {
+    s.replace("%2F", "/").replace("%23", "#").replace("%20", " ").replace("%25", "%")
+}
+
 fn fts_query(raw: &str) -> String {
     let terms: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric())
@@ -569,17 +588,15 @@ impl Memoria {
         Ok(lines(rows, "sin proyectos registrados"))
     }
 
-    #[tool(description = "Ficha completa de un proyecto: datos, decisiones, lecciones, errores y skills usadas")]
-    fn proyecto_ficha(&self, Parameters(a): Parameters<FichaArgs>) -> Result<String, String> {
-        let db = self.db.lock().map_err(|e| e.to_string())?;
-        let p = a.nombre.clone();
+    fn ficha_texto(db: &Connection, nombre: &str) -> Result<String, String> {
+        let p = nombre.to_string();
         let (ruta, stack, resumen, repo, url_prod, url_dev, url_docs, padre, tipo, estado, creado): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, String) =
             db.query_row("SELECT ruta, stack, resumen, repo, url_prod, url_dev, url_docs, proyecto_padre, tipo, estado, creado FROM proyectos WHERE nombre=?1", params![p], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))
-            }).map_err(|_| format!("proyecto '{}' no existe", a.nombre))?;
+            }).map_err(|_| format!("proyecto '{}' no existe", nombre))?;
 
         let mut out = vec![
-            format!("# {}", a.nombre),
+            format!("# {}", nombre),
             format!("ruta: {} | stack: {} | estado: {} | desde: {}", ruta.unwrap_or_else(|| "-".into()), stack.unwrap_or_else(|| "-".into()), estado, creado),
             format!("resumen: {}", resumen.unwrap_or_else(|| "-".into())),
             format!("repo: {}", repo.unwrap_or_else(|| "-".into())),
@@ -640,6 +657,12 @@ impl Memoria {
             "SELECT skill, coalesce(resultado,'-'), coalesce(nota,'') FROM skills_usadas WHERE proyecto=?1 ORDER BY creado DESC",
             &[&p], |r| Ok(format!("- {} [{}] {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))), "sin skills"));
         Ok(out.join("\n"))
+    }
+
+    #[tool(description = "Ficha completa de un proyecto: datos, decisiones, lecciones, errores y skills usadas")]
+    fn proyecto_ficha(&self, Parameters(a): Parameters<FichaArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        Self::ficha_texto(&db, &a.nombre)
     }
 
     #[tool(description = "Registra una decision de arquitectura o implementacion: que se hizo, por que y que se descarto")]
@@ -1358,7 +1381,76 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
 }
 
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for Memoria {}
+impl ServerHandler for Memoria {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder().enable_tools().enable_resources().build(),
+        )
+        .with_server_info(Implementation::from_build_env())
+        .with_instructions(
+            "Memoria de proyectos jorgito. Tools para guardar/consultar; resources jorgito://proyecto/<nombre> con la ficha completa."
+                .to_string(),
+        )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let db = self.db.lock().map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let mut filas: Vec<(String, String, String, String)> = Vec::new();
+        {
+            let mut st = db.prepare(
+                "SELECT nombre, coalesce(resumen,''), coalesce(tipo,''), coalesce(proyecto_padre,'') FROM proyectos ORDER BY nombre",
+            ).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            let it = st.query_map([], |r| {
+                Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?))
+            }).map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            for row in it {
+                filas.push(row.map_err(|e| McpError::internal_error(e.to_string(), None))?);
+            }
+        }
+        let resources = filas.into_iter().map(|(n, res, tipo, padre)| {
+            let mut r = Resource::new(format!("jorgito://proyecto/{}", uri_encode(&n)), n.clone());
+            r.description = Some(if tipo.is_empty() {
+                format!("{}: {}", n, res)
+            } else {
+                format!("{} [{}] (parte de {}): {}", n, tipo, padre, res)
+            });
+            r.mime_type = Some("text/markdown".into());
+            r
+        }).collect();
+        Ok(ListResourcesResult { resources, ..Default::default() })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let uri = request.uri.clone();
+        let nombre = uri_decode(uri.strip_prefix("jorgito://proyecto/").unwrap_or(""));
+        let db = self.db.lock().map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        match Self::ficha_texto(&db, &nombre) {
+            Ok(mut texto) => {
+                if let Ok(hijos) = query_lines(&db,
+                    "SELECT nombre FROM proyectos WHERE proyecto_padre=?1 ORDER BY coalesce(tipo,''), nombre",
+                    &[&nombre], |r| r.get::<_, String>(0))
+                {
+                    for h in hijos {
+                        if let Ok(hf) = Self::ficha_texto(&db, &h) {
+                            texto.push_str("\n\n---\n\n");
+                            texto.push_str(&hf);
+                        }
+                    }
+                }
+                Ok(ReadResourceResult::new(vec![ResourceContents::text(texto, uri)]).into())
+            }
+            Err(_) => Err(McpError::resource_not_found("resource_not_found", None)),
+        }
+    }
+}
 
 fn db_path() -> String {
     if let Ok(p) = std::env::var("MEMORIA_DB") { return p; }
