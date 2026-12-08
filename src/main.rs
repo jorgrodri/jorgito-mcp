@@ -11,11 +11,12 @@ use axum::{
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    handler::server::{router::tool::ToolRouter, skill_catalog::SkillCatalog, wrapper::Parameters},
     model::{
-        Implementation, ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
-        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-        ServerConfig,
+        GetSkillRequestParams, GetSkillResult, Implementation, ListResourcesResult,
+        ListSkillsResult, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
+        ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig,
     },
     schemars::JsonSchema,
     service::RequestContext,
@@ -121,6 +122,22 @@ pub struct SkillArgs {
     pub proyecto: Option<String>,
     /// Para que se uso y como salio
     pub nota: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkillFile {
+    /// Ruta relativa dentro de la skill (ej: references/guia.md)
+    pub ruta: String,
+    /// Contenido de texto del archivo
+    pub contenido: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SkillSubirArgs {
+    /// Nombre de la skill (carpeta)
+    pub nombre: String,
+    /// Archivos a subir; SKILL.md es obligatorio
+    pub archivos: Vec<SkillFile>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -303,7 +320,25 @@ pub struct ImportarArgs {
 #[derive(Clone)]
 pub struct Memoria {
     db: Arc<Mutex<Connection>>,
+    skills: Arc<SkillCatalog>,
     tool_router: ToolRouter<Self>,
+}
+
+fn skills_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("SKILLS_DIR") {
+        return std::path::PathBuf::from(d);
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    let opencode = Path::new(&home).join(".config").join("opencode").join("skills");
+    if opencode.is_dir() {
+        return opencode;
+    }
+    if Path::new("/data").is_dir() {
+        return std::path::PathBuf::from("/data/skills");
+    }
+    std::path::PathBuf::from("skills")
 }
 
 fn uri_encode(s: &str) -> String {
@@ -476,8 +511,13 @@ impl Memoria {
                 conn.execute_batch(&format!("ALTER TABLE proyectos ADD COLUMN {} {}", col, ty))?;
             }
         }
+        let dir = skills_dir();
+        std::fs::create_dir_all(&dir).ok();
+        let skills = SkillCatalog::from_dir(&dir).map_err(|e| anyhow::anyhow!("skills: {:?}", e))?;
+        tracing::info!("skills en {} ({} recursos)", dir.display(), skills.resources().len());
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
+            skills: Arc::new(skills),
             tool_router: Self::tool_router(),
         })
     }
@@ -1163,6 +1203,37 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
         Ok(out.join("\n").trim().to_string())
     }
 
+    #[tool(description = "Sube (crea o actualiza) una skill al servidor: SKILL.md y sus archivos de referencia, y recarga el catalogo")]
+    fn skill_subir(&self, Parameters(a): Parameters<SkillSubirArgs>) -> Result<String, String> {
+        if !a.nombre.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.') || a.nombre.contains("..") {
+            return Err("nombre de skill invalido".into());
+        }
+        if !a.archivos.iter().any(|x| x.ruta == "SKILL.md") {
+            return Err("falta SKILL.md".into());
+        }
+        let root = skills_dir().join(&a.nombre);
+        for archivo in &a.archivos {
+            let rel = Path::new(&archivo.ruta);
+            if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(format!("ruta invalida: {}", archivo.ruta));
+            }
+            let destino = root.join(rel);
+            if let Some(padre) = destino.parent() {
+                std::fs::create_dir_all(padre).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&destino, &archivo.contenido).map_err(|e| e.to_string())?;
+        }
+        self.skills.reload().map_err(|e| format!("{:?}", e))?;
+        Ok(format!("skill '{}' subida ({} archivos)", a.nombre, a.archivos.len()))
+    }
+
+    #[tool(description = "Recarga el catalogo de skills desde el disco (despues de agregar o editar SKILL.md)")]
+    fn skills_recargar(&self) -> Result<String, String> {
+        self.skills.reload().map_err(|e| format!("{:?}", e))?;
+        let lista = self.skills.list_skills();
+        Ok(format!("skills recargadas: {} ({} recursos)", lista.skills.len(), self.skills.resources().len()))
+    }
+
     #[tool(description = "Elimina duplicados exactos (misma clave natural) dejando la entrada mas antigua; idempotente")]
     fn memoria_dedupe(&self) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
@@ -1384,7 +1455,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
 impl ServerHandler for Memoria {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
-            ServerCapabilities::builder().enable_tools().enable_resources().build(),
+            ServerCapabilities::builder().enable_tools().enable_resources().enable_skills_with_directory_read().build(),
         )
         .with_server_info(Implementation::from_build_env())
         .with_instructions(
@@ -1411,7 +1482,7 @@ impl ServerHandler for Memoria {
                 filas.push(row.map_err(|e| McpError::internal_error(e.to_string(), None))?);
             }
         }
-        let resources = filas.into_iter().map(|(n, res, tipo, padre)| {
+        let mut resources: Vec<Resource> = filas.into_iter().map(|(n, res, tipo, padre)| {
             let mut r = Resource::new(format!("jorgito://proyecto/{}", uri_encode(&n)), n.clone());
             r.description = Some(if tipo.is_empty() {
                 format!("{}: {}", n, res)
@@ -1421,6 +1492,7 @@ impl ServerHandler for Memoria {
             r.mime_type = Some("text/markdown".into());
             r
         }).collect();
+        resources.extend(self.skills.resources());
         Ok(ListResourcesResult { resources, ..Default::default() })
     }
 
@@ -1430,6 +1502,9 @@ impl ServerHandler for Memoria {
         _ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.clone();
+        if let Some(r) = self.skills.read_resource(&uri) {
+            return Ok(r.into());
+        }
         let nombre = uri_decode(uri.strip_prefix("jorgito://proyecto/").unwrap_or(""));
         let db = self.db.lock().map_err(|e| McpError::internal_error(e.to_string(), None))?;
         match Self::ficha_texto(&db, &nombre) {
@@ -1449,6 +1524,30 @@ impl ServerHandler for Memoria {
             }
             Err(_) => Err(McpError::resource_not_found("resource_not_found", None)),
         }
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(self.skills.list_skills())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        self.skills.get_skill(&request.uri)
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceDirectoryResult, McpError> {
+        self.skills.read_resource_directory(&request.uri)
     }
 }
 

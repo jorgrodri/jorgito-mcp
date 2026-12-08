@@ -45,6 +45,15 @@ curl -X POST https://TU-DOMINIO/mcp \
 
 Se listan con `resources/list` y se leen con `resources/read`. Sirven para que el cliente tenga el contexto sin gastar una tool call.
 
+### Skills (SEP-2640)
+
+El servidor expone el catálogo de skills de `SKILLS_DIR` con `skills/list`, `skills/get` y
+`resources/directory/read`. Cada skill se sirve como `skill://<nombre>/SKILL.md` (más sus referencias).
+
+- `SKILLS_DIR`: directorio del catálogo. Si falta: `~/.config/opencode/skills` si existe,
+  `/data/skills` en Docker, o `./skills`.
+- Tools: `skill_subir` (sube SKILL.md + referencias y recarga) y `skills_recargar`.
+
 ### Tools (15)
 
 `global_guardar` / `global_listar` (contexto global del usuario), `proyecto_registrar` (con `proyecto_padre` y `tipo`), `proyecto_listar`, `proyecto_ficha`, `proyecto_importar`, `proyecto_vincular`,
