@@ -125,6 +125,12 @@ pub struct SkillArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct RestaurarArgs {
+    /// Contenido base64 devuelto por memoria_backup
+    pub datos: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SkillFile {
     /// Ruta relativa dentro de la skill (ej: references/guia.md)
     pub ruta: String,
@@ -1201,6 +1207,38 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             out.push(String::new());
         }
         Ok(out.join("\n").trim().to_string())
+    }
+
+    #[tool(description = "Backup exacto de toda la memoria: devuelve la base SQLite completa en base64 (JSON con ruta, bytes y base64)")]
+    fn memoria_backup(&self) -> Result<String, String> {
+        {
+            let db = self.db.lock().map_err(|e| e.to_string())?;
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| e.to_string())?;
+        }
+        let ruta = db_path();
+        let bytes = std::fs::read(&ruta).map_err(|e| format!("no se pudo leer {}: {}", ruta, e))?;
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(serde_json::json!({ "ruta": ruta, "bytes": bytes.len(), "base64": b64 }).to_string())
+    }
+
+    #[tool(description = "Restaura la memoria completa desde el base64 de memoria_backup (reemplaza la base actual)")]
+    fn memoria_restaurar(&self, Parameters(a): Parameters<RestaurarArgs>) -> Result<String, String> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(a.datos.trim()).map_err(|e| format!("base64 invalido: {}", e))?;
+        if bytes.len() < 16 || &bytes[..16] != b"SQLite format 3\0" {
+            return Err("no parece una base SQLite valida".into());
+        }
+        let ruta = db_path();
+        let tmp = format!("{}.restore", ruta);
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("no se pudo escribir {}: {}", tmp, e))?;
+        let mut g = self.db.lock().map_err(|e| e.to_string())?;
+        let vieja = std::mem::replace(&mut *g, Connection::open_in_memory().map_err(|e| e.to_string())?);
+        drop(vieja);
+        std::fs::rename(&tmp, &ruta).map_err(|e| format!("no se pudo reemplazar {}: {}", ruta, e))?;
+        *g = Connection::open(&ruta).map_err(|e| e.to_string())?;
+        g.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").map_err(|e| e.to_string())?;
+        Ok(format!("memoria restaurada en {} ({} bytes)", ruta, bytes.len()))
     }
 
     #[tool(description = "Sube (crea o actualiza) una skill al servidor: SKILL.md y sus archivos de referencia, y recarga el catalogo")]
