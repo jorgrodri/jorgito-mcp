@@ -1174,7 +1174,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
         let conteo = |tabla: &str| -> i64 {
             db.query_row(
                 &format!("SELECT count(*) FROM {} WHERE proyecto=?1 OR proyecto IN (SELECT nombre FROM proyectos WHERE proyecto_padre=?1)", tabla),
-                params![p, p], |r| r.get(0)).unwrap_or(0)
+                params![p], |r| r.get(0)).unwrap_or(0)
         };
         let hijo_tiene = |col: &str| -> bool {
             db.query_row(
@@ -1201,9 +1201,9 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             ("variables de entorno", conteo("variables_entorno") > 0, !es_docs),
             ("builds", conteo("builds") > 0, !es_docs),
             ("deploys", conteo("deploys") > 0, !es_docs),
-            ("decisiones", conteo("decisiones") > 0, true),
+            ("decisiones", conteo("decisiones") > 0, !es_docs),
             ("lecciones", conteo("lecciones") > 0, true),
-            ("cambios", conteo("cambios") > 0, true),
+            ("cambios", conteo("cambios") > 0, !es_docs),
             ("errores registrados", conteo("errores") > 0, false),
             ("skills usadas", conteo("skills_usadas") > 0, false),
         ];
