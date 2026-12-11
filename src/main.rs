@@ -186,6 +186,12 @@ pub struct SoloProyectoArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AuditarArgs {
+    /// Proyecto a auditar
+    pub proyecto: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct BriefArgs {
     /// Proyecto (si tiene partes, trae el brief de cada una)
     pub proyecto: String,
@@ -1149,6 +1155,60 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             "SELECT comando, coalesce(proposito,'-') FROM builds WHERE proyecto=?1 ORDER BY creado DESC",
             &[&a.proyecto], |r| Ok(format!("- {} | {}", r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?;
         Ok(lines(Ok(rows), "sin builds registrados"))
+    }
+
+    #[tool(description = "Audita si un proyecto tiene TODO guardado: repo, URLs, stack, brief, API, variables, builds, deploys, decisiones, lecciones y cambios. Devuelve checklist y % de completitud")]
+    fn proyecto_auditar(&self, Parameters(a): Parameters<AuditarArgs>) -> Result<String, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let p = a.proyecto.clone();
+        let base: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
+            db.query_row("SELECT ruta, stack, resumen, repo, url_prod, url_dev, url_docs, brief, tipo FROM proyectos WHERE nombre=?1",
+                params![p], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
+                .optional().map_err(|e| e.to_string())?;
+        let (ruta, stack, resumen, repo, prod, dev, docs, brief, tipo) = match base {
+            Some(v) => v,
+            None => return Err(format!("proyecto '{}' no existe", a.proyecto)),
+        };
+        let conteo = |tabla: &str| -> i64 {
+            db.query_row(&format!("SELECT count(*) FROM {} WHERE proyecto=?1", tabla), params![p], |r| r.get(0)).unwrap_or(0)
+        };
+        let hijos: i64 = db.query_row("SELECT count(*) FROM proyectos WHERE proyecto_padre=?1", params![p], |r| r.get(0)).unwrap_or(0);
+        let llena = |v: &Option<String>| v.as_deref().map(|x| !x.trim().is_empty()).unwrap_or(false);
+        let checks: Vec<(&str, bool, bool)> = vec![
+            // (nombre, ok, obligatorio)
+            ("ruta", llena(&ruta), true),
+            ("stack", llena(&stack), true),
+            ("resumen", llena(&resumen), true),
+            ("repo", llena(&repo), true),
+            ("url_prod", llena(&prod), tipo.as_deref() != Some("backend") && tipo.as_deref() != Some("desktop")),
+            ("url_dev o url_docs", llena(&dev) || llena(&docs), false),
+            ("brief (ESTADO/DECISIONES/REGLAS)", llena(&brief), true),
+            ("partes vinculadas", hijos > 0, false),
+            ("endpoints/API", conteo("endpoints") > 0, true),
+            ("variables de entorno", conteo("variables_entorno") > 0, true),
+            ("builds", conteo("builds") > 0, true),
+            ("deploys", conteo("deploys") > 0, true),
+            ("decisiones", conteo("decisiones") > 0, true),
+            ("lecciones", conteo("lecciones") > 0, true),
+            ("cambios", conteo("cambios") > 0, true),
+            ("errores registrados", conteo("errores") > 0, false),
+            ("skills usadas", conteo("skills_usadas") > 0, false),
+        ];
+        let obligatorios: Vec<&(&str, bool, bool)> = checks.iter().filter(|x| x.2).collect();
+        let ok = obligatorios.iter().filter(|x| x.1).count();
+        let total = obligatorios.len();
+        let pct = if total == 0 { 100 } else { ok * 100 / total };
+        let mut out = vec![format!("# auditoria de '{}' => {}% ({}/{})", a.proyecto, pct, ok, total)];
+        for (nombre, estado, oblig) in &checks {
+            let marca = if *estado { "OK " } else if *oblig { "FALTA" } else { "opcional" };
+            out.push(format!("- [{}] {}", marca, nombre));
+        }
+        let faltan: Vec<&str> = checks.iter().filter(|x| !x.1 && x.2).map(|x| x.0).collect();
+        if !faltan.is_empty() {
+            out.push(String::new());
+            out.push(format!("Para completar: {}", faltan.join(", ")));
+        }
+        Ok(out.join("\n"))
     }
 
     #[tool(description = "Guarda o actualiza el resumen compacto (brief) de un proyecto; se muestra primero en memoria_brief")]
