@@ -1157,7 +1157,7 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
         Ok(lines(Ok(rows), "sin builds registrados"))
     }
 
-    #[tool(description = "Audita si un proyecto tiene TODO guardado: repo, URLs, stack, brief, API, variables, builds, deploys, decisiones, lecciones y cambios. Devuelve checklist y % de completitud")]
+    #[tool(description = "Audita si un proyecto tiene TODO guardado: repo, URLs, stack, brief, API, variables, builds, deploys, decisiones, lecciones y cambios. Un padre suma lo de sus partes. Devuelve checklist y % de completitud")]
     fn proyecto_auditar(&self, Parameters(a): Parameters<AuditarArgs>) -> Result<String, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let p = a.proyecto.clone();
@@ -1169,25 +1169,38 @@ fn ficha_corta(db: &Connection, nombre: &str, cap: usize) -> Result<Vec<String>,
             Some(v) => v,
             None => return Err(format!("proyecto '{}' no existe", a.proyecto)),
         };
-        let conteo = |tabla: &str| -> i64 {
-            db.query_row(&format!("SELECT count(*) FROM {} WHERE proyecto=?1", tabla), params![p], |r| r.get(0)).unwrap_or(0)
-        };
         let hijos: i64 = db.query_row("SELECT count(*) FROM proyectos WHERE proyecto_padre=?1", params![p], |r| r.get(0)).unwrap_or(0);
+        // Una parte no tiene hijos: cuenta solo lo suyo. Un padre suma lo de sus partes.
+        let conteo = |tabla: &str| -> i64 {
+            db.query_row(
+                &format!("SELECT count(*) FROM {} WHERE proyecto=?1 OR proyecto IN (SELECT nombre FROM proyectos WHERE proyecto_padre=?1)", tabla),
+                params![p, p], |r| r.get(0)).unwrap_or(0)
+        };
+        let hijo_tiene = |col: &str| -> bool {
+            db.query_row(
+                &format!("SELECT count(*) FROM proyectos WHERE proyecto_padre=?1 AND {} IS NOT NULL AND {} != ''", col, col),
+                params![p], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+        };
+        let hijos_no_playbook: i64 = db.query_row(
+            "SELECT count(*) FROM proyectos WHERE proyecto_padre=?1 AND coalesce(tipo,'') != 'playbook'",
+            params![p], |r| r.get(0)).unwrap_or(0);
+        // Un recetario (playbook) no tiene codigo: no se le exigen repo/URL/API/vars/builds/deploys.
+        let es_docs = tipo.as_deref() == Some("playbook") || (hijos > 0 && hijos_no_playbook == 0);
         let llena = |v: &Option<String>| v.as_deref().map(|x| !x.trim().is_empty()).unwrap_or(false);
+        let es_servicio = matches!(tipo.as_deref(), Some("backend") | Some("desktop") | Some("servicio"));
         let checks: Vec<(&str, bool, bool)> = vec![
-            // (nombre, ok, obligatorio)
-            ("ruta", llena(&ruta), true),
+            ("ruta", llena(&ruta), !es_docs),
             ("stack", llena(&stack), true),
             ("resumen", llena(&resumen), true),
-            ("repo", llena(&repo), true),
-            ("url_prod", llena(&prod), tipo.as_deref() != Some("backend") && tipo.as_deref() != Some("desktop")),
-            ("url_dev o url_docs", llena(&dev) || llena(&docs), false),
+            ("repo", llena(&repo) || hijo_tiene("repo"), !es_docs),
+            ("url_prod", llena(&prod) || hijo_tiene("url_prod"), !es_docs && !es_servicio),
+            ("url_dev o url_docs", llena(&dev) || llena(&docs) || hijo_tiene("url_dev") || hijo_tiene("url_docs"), false),
             ("brief (ESTADO/DECISIONES/REGLAS)", llena(&brief), true),
             ("partes vinculadas", hijos > 0, false),
-            ("endpoints/API", conteo("endpoints") > 0, true),
-            ("variables de entorno", conteo("variables_entorno") > 0, true),
-            ("builds", conteo("builds") > 0, true),
-            ("deploys", conteo("deploys") > 0, true),
+            ("endpoints/API", conteo("endpoints") > 0, !es_docs),
+            ("variables de entorno", conteo("variables_entorno") > 0, !es_docs),
+            ("builds", conteo("builds") > 0, !es_docs),
+            ("deploys", conteo("deploys") > 0, !es_docs),
             ("decisiones", conteo("decisiones") > 0, true),
             ("lecciones", conteo("lecciones") > 0, true),
             ("cambios", conteo("cambios") > 0, true),
